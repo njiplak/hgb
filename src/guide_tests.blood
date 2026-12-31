@@ -1,0 +1,63 @@
+namespace hgb
+
+/// What a command that needs no project prints.
+priv fn output_of(argv: [str]) -> str fails { AppError } {
+    answer(parse_args(argv)?)? ?? fail AppError { text: "it needs a project" }
+}
+
+priv fn error_of(argv: [str]) -> str {
+    try { output_of(argv)?; "" } catch { AppError { text } => text }
+}
+
+priv const TOPICS: [str; 6] = ["overview", "remotion", "motion-canvas", "cli", "architecture", "troubleshooting"]
+
+test "guide: every topic, as text and JSON" {
+    assert guide_topics().len() == TOPICS.len()
+    for name in TOPICS {
+        let text = output_of(["guide", name.clone()])?
+        assert text.len() > 1000 && text.ends_with("\n")
+        for line in text.split("\n") { assert line.len() <= 110 }
+        let page = std.json.decode<GuideTopic>(output_of(["guide", name.clone(), "--json"])?)?
+        assert page.topic == name && !page.summary.is_empty() && page.body == text
+    }
+    assert output_of(["guide"])? == output_of(["guide", "overview"])?
+    assert output_of(["guide", "--json"])? == output_of(["guide", "overview", "--json"])?
+}
+
+test "guide list: every topic, as text and JSON" {
+    let text = output_of(["guide", "list"])?
+    let index = std.json.decode<GuideIndex>(output_of(["guide", "list", "--json"])?)?
+    assert index.topics.len() == TOPICS.len()
+    for i in 0..TOPICS.len() {
+        assert index.topics[i].topic == TOPICS[i]
+        assert text.contains("  ${TOPICS[i]} ") && text.contains(index.topics[i].summary)
+    }
+}
+
+test "guide: an unknown topic names the valid ones" {
+    let message = error_of(["guide", "nope"])
+    assert message.contains("\"nope\"")
+    for name in TOPICS { assert message.contains(name) }
+    assert error_of(["guide", "cli", "remotion"]).contains("usage: hgb guide")
+    assert error_of(["list", "a.ts", "--json"]).contains("--json")
+}
+
+test "help: top level and per command" {
+    let top = output_of([])?
+    assert top == output_of(["--help"])? && top == output_of(["-h"])? && top.contains("hgb guide")
+    for (cmd, option) in [("render", "--vfr-holds"), ("still", "-o PATH"), ("list", "--props"), ("verify", "--baseline-dir"), ("guide", "--json")] {
+        assert top.contains("  hgb $cmd ")
+        let help = output_of([cmd.clone(), "--help"])?
+        assert help.starts_with("usage: hgb $cmd ") && help.contains(option) && help.contains("Examples:\n  hgb $cmd")
+        assert help == output_of([cmd.clone(), "-h"])?
+    }
+    // Help wins over missing arguments, but not over a command that does not exist.
+    assert output_of(["render", "a.ts", "-h"])?.starts_with("usage: hgb render")
+    assert error_of(["nope", "--help"]).contains("unknown command")
+    assert error_of(["render"]).contains("usage: hgb render")
+}
+
+test "version is the package's" {
+    assert output_of(["--version"])? == "hgb $VERSION\n" && output_of(["-V"])? == "hgb $VERSION\n"
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("package.blood")?.contains("version: \"$VERSION\"") }
+}

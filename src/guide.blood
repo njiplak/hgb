@@ -1,0 +1,370 @@
+namespace hgb
+
+// `hgb guide`: the documentation that ships inside the binary. Topics are raw strings, so keep a
+// double quote away from a hash in them.
+
+/// One page of `hgb guide`, and what `--json` prints for it.
+@derive(std.Json)
+pub struct GuideTopic { topic: str, summary: str, body: str }
+
+@derive(std.Json)
+priv struct GuideEntry { topic: str, summary: str }
+
+@derive(std.Json)
+priv struct GuideIndex { topics: Vec<GuideEntry> }
+
+/// Every topic, in the order of `hgb guide list`.
+pub fn guide_topics() -> Vec<GuideTopic> {
+    [
+        GuideTopic { topic: "overview", summary: "Quickstart, everyday workflow and key flags", body: GUIDE_OVERVIEW.clone() },
+        GuideTopic { topic: "remotion", summary: "Supported Remotion APIs and CSS, bundled fonts, static holds, verify", body: GUIDE_REMOTION.clone() },
+        GuideTopic { topic: "motion-canvas", summary: "Supported nodes, signals and generators, .meta files, audio, --vfr-holds, limitations", body: GUIDE_MOTION_CANVAS.clone() },
+        GuideTopic { topic: "cli", summary: "Every command and flag, defaults, bitrate cap, font resolution, exit codes", body: GUIDE_CLI.clone() },
+        GuideTopic { topic: "architecture", summary: "SIR1 and DLR1 pipelines, threads, package layout", body: GUIDE_ARCHITECTURE.clone() },
+        GuideTopic { topic: "troubleshooting", summary: "Common errors and their fixes", body: GUIDE_TROUBLESHOOTING.clone() },
+    ]
+}
+
+/// What `hgb guide <name>` prints; `name` is a topic or `list`.
+pub fn guide_text(name: str, json: bool) -> str fails { AppError } {
+    let topics = guide_topics()
+    if name == "list" { return if json { guide_index_json(topics) } else { guide_index(topics) } }
+    for t in topics {
+        if t.topic == name { return if json { "${std.json.encode(t)}\n" } else { t.body.clone() } }
+    }
+    let names = std.text.join([t.topic.clone() for t in topics], ", ")
+    fail AppError { text: "no guide topic \"$name\"; topics: $names (or \"list\")" }
+}
+
+priv fn guide_index_json(topics: [GuideTopic]) -> str {
+    let index = GuideIndex { topics: [GuideEntry { topic: t.topic.clone(), summary: t.summary.clone() } for t in topics] }
+    "${std.json.encode(index)}\n"
+}
+
+priv fn guide_index(topics: [GuideTopic]) -> str {
+    let out = "hgb guide topics (run `hgb guide <topic>`, or add `--json`):\n"
+    for t in topics {
+        let name = t.topic.clone()
+        while name.len() < 17 { name.push(" ") }
+        out.push("  $name${t.summary}\n")
+    }
+    out
+}
+
+priv const GUIDE_OVERVIEW: str = r#"hgb guide
+
+hgb renders Remotion and Motion Canvas projects to MP4 without a browser, Node or FFmpeg.
+Scenes run in an embedded QuickJS, a SIMD rasterizer paints them, macOS encodes them.
+Needs macOS on Apple Silicon, and `bun` on PATH for .ts/.tsx entries.
+
+Quickstart (from the repository root: the bundler and fonts are found relative to it):
+  Remotion
+    hgb list   examples/src/index.ts
+    hgb still  examples/src/index.ts HelloMotion 75 -o out/hello.png
+    hgb render examples/src/index.ts HelloMotion -o out/hello.mp4
+  Motion Canvas (the project is a composition, and so is each scene)
+    hgb list   js/fixtures/mc/project.ts
+    hgb render js/fixtures/mc/project.ts mc-fixture -o out/mc.mp4 --vfr-holds
+
+Workflow:
+  1. hgb list ENTRY                       ids, sizes, fps, lengths
+  2. hgb still ENTRY ID FRAME -o f.png    check single frames while you edit
+  3. hgb render ENTRY ID -o out.mp4       the whole video
+  4. hgb verify ENTRY                     SSIM against reference PNGs
+
+Key flags:
+  --bitrate BPS      default 8000000, at most 100000000; lower it for smaller files
+  --vfr-holds        store still stretches as long frames: faster and smaller
+  --audio PATH       replace the sound track; --no-audio drops it
+  --props JSON       Remotion input props
+  --engine NAME      remotion or motion-canvas, when detection is wrong
+
+Good to know:
+  - Remotion text is always Inter. A subset of CSS works, inline styles only.
+  - Motion Canvas: view.fill(...) is not painted; add a full-size <Rect> instead.
+  - Most unsupported features stop with an error rather than draw something else.
+
+More: hgb guide list | hgb guide <topic> [--json] | hgb <command> --help
+"#
+
+priv const GUIDE_REMOTION: str = r#"# Remotion
+
+hgb replaces `remotion` and `react` with its own small versions while bundling. A frame has to
+follow from useCurrentFrame() and props alone.
+
+  hgb render examples/src/index.ts SlidesCaptions --props '{"durationInSeconds":5}' -o out/s.mp4
+
+## APIs
+  remotion           registerRoot, Composition, Folder, Sequence, AbsoluteFill, useCurrentFrame,
+                     useVideoConfig, getInputProps, interpolate, spring, measureSpring, Easing,
+                     staticFile
+  @remotion/fonts    loadFont (does nothing: the fonts are built in, see below)
+  Composition        defaultProps and calculateMetadata (may be async; no timers or network)
+  Sequence           from, durationInFrames, trimBefore, freeze (a frame), hidden, layout="none",
+                     width, height; not loop or playbackRate
+  react              function and class components, context, fragments, memo, forwardRef, Children,
+                     useMemo, useCallback, useRef; useState keeps its initial value
+  Not there          Series, Loop, Still, Img, Video, Audio, random, interpolateColors, delayRender,
+                     other @remotion/* packages; state updates fail and effects never run
+
+## Elements
+div span p h1-h6 strong b label section article header footer main aside nav figure figcaption
+address. No img, svg, canvas or video; no className, stylesheets or CSS/asset imports.
+
+## CSS (inline styles)
+  Layout       display block|flex|inline-block|none; position relative|absolute; inset, top...;
+               width, height (px or %), maxWidth; padding, margin, gap; boxSizing
+  Flex         flexDirection row|column, flexWrap, flex, flexGrow/Shrink/Basis,
+               justifyContent start|center|end|space-between, alignItems start|center|end|stretch
+  Paint        color, backgroundColor, linear-gradient (2 to 8 stops), one solid border on all sides,
+               one borderRadius, one boxShadow (no inset), opacity
+  Transform    translate, scale, rotate, skewX, skewY, matrix; 2D, around the center
+  Text         fontSize, fontWeight, lineHeight; wraps at words
+  Units        px em rem vw vh
+  Not there    textAlign other than left, letterSpacing, overflow hidden, zIndex, filter, alignSelf,
+               minWidth/minHeight, fontStyle italic, transformOrigin, grid, dashed borders
+Anything else stops with `Unsupported style <property>: <value>`.
+Centered text: put it in a flex box with justifyContent center.
+
+## Fonts
+Text is always Inter; fontFamily is accepted and ignored. Weights below 500 use Regular, 500 to 699
+SemiBold, 700 and up ExtraBold. The files come from examples/public/fonts, or from --fonts-dir.
+
+## Static holds
+Consecutive frames whose scenes are byte-for-byte the same are painted once. The summary shows it:
+`150 frames ..., 86 painted, 64 held`. --vfr-holds also skips encoding the held ones again.
+
+## Sound
+<Audio> is not supported. Add a mono or stereo track with --audio track.mp3.
+
+## verify
+`hgb verify examples/src/index.ts` paints 9 keyframes of HelloMotion and SlidesCaptions, saves them
+in out/blood_frames, and prints SSIM and color differences against Remotion's own PNGs in
+examples/baseline/frames. It works for these two compositions only. It only reports: a low SSIM does
+not change the exit code.
+
+See also: hgb guide cli | hgb guide troubleshooting | hgb guide motion-canvas
+"#
+
+priv const GUIDE_MOTION_CANVAS: str = r#"# Motion Canvas
+
+The entry is the project file, the one that calls makeProject(). The whole project is a composition
+named after `name` (or the file), and every scene is one named after its file.
+
+  hgb list   js/fixtures/mc/project.ts
+  hgb still  js/fixtures/mc/project.ts second 5 -o out/second.png
+  hgb render js/fixtures/mc/project.ts mc-fixture -o out/mc.mp4 --vfr-holds
+
+## Nodes
+  Node Layout Rect Circle Line Path Txt, plus Gradient, blur() and Matrix
+  Layout     flex rows and columns with gap, padding, margin, grow, shrink; no wrap
+  Paint      fill, stroke, lineWidth, lineDash, lineCap, lineJoin, arrows, start/end, shadows,
+             opacity, zIndex, clip, radius (one per box: the largest corner), filters={[blur(8)]}
+  Gradients  linear and radial, as the fill of Rect and full Circle
+
+## Signals and refs
+  createSignal createComputed createRef createRefArray createRefMap makeRef
+  node.x(300, 1)              tween to 300 in 1 s, easeInOutCubic unless you pass an easing
+  node.x(300, 1).to(0, 1)     queue; also back, wait, do, run
+
+## Generators
+  all any chain delay sequence loop loopFor run join cancel tween waitFor waitUntil
+  useDuration useTime usePlayback useRandom useScene useThread; easings and Vector2, Color
+  Yielding a promise is not supported.
+
+## .meta files
+Read next to the file they belong to: project.meta for project.ts, intro.meta for intro.tsx.
+  project    {"shared":{"size":{"x":1920,"y":1080},"background":"rgb(16,24,32)","audioOffset":0},
+              "rendering":{"fps":30,"resolutionScale":1}}
+  scene      {"timeEvents":[{"name":"reveal","targetTime":2.5}],"seed":1}
+The defaults are 1920x1080 at 30 fps without a background. waitUntil("reveal") waits until 2.5 s
+into its scene. An event that is not in the .meta file does not wait at all.
+
+## Audio
+makeProject({audio}) is encoded as AAC, shifted by audioOffset, and cut or padded to the video.
+Single scenes have none. --audio PATH replaces it, --no-audio drops it. Mono or stereo only.
+
+## Holds
+--vfr-holds stores a still stretch as long samples (up to 60 frames each) instead of encoding each
+frame. Best for slides and narration. Leave it off if an editor needs a constant frame rate.
+
+## Fonts
+Families map to three: names with mono, menlo, courier or consolas are JetBrains Mono (Courier New
+if it is not installed); stix, katex, georgia, times, cambria or serif are STIX Two Text; the rest is
+Inter, or the TTF given with --sans-font.
+
+## Limitations
+  - view.fill(...) is not painted and gives no error. Add a full-frame Rect first, or set
+    `background` in project.meta:
+      view.add(<Rect size={[1920, 1080]} fill={'#101820'} />);
+  - No Img, Video, Code, Latex, SVG or Camera nodes, and no scene transitions.
+  - No gradients on lines, text or partial circles; no conical gradients; no flex wrap.
+  - No shaders, composite operations or smoothCorners. blur is the only filter.
+  - Property names that hgb does not know are ignored.
+
+## verify
+`hgb verify project.ts --baseline-dir DIR` compares with DIR/ref_<scene>_f<NNNNN>.png, where NNNNN
+counts frames from the start of the project. It writes blood_<scene>_f<NNNNN>.png to --out-dir, or
+next to the references. DIR defaults to out/mc_frames.
+
+See also: hgb guide cli | hgb guide troubleshooting
+"#
+
+priv const GUIDE_CLI: str = r#"# Commands and flags
+
+  hgb render <entry> <composition> -o out.mp4 [options]
+  hgb still  <entry> <composition> <frame> -o out.png [options]
+  hgb list   <entry> [options]
+  hgb verify <entry> [--baseline-dir DIR] [--out-dir DIR] [options]
+  hgb guide  [topic|list] [--json]
+  hgb --version | -V
+  hgb [command] --help | -h
+
+<entry>   .ts or .tsx: bundled with bun first. Anything else is read as a ready .js bundle, made by
+          `bun js/bundle.mjs entry.ts out.js` or `bun js/mc/bundle.mjs project.ts out.js`.
+<frame>   counts from 0.
+
+## render, still, list, verify
+  --engine NAME       auto, remotion or motion-canvas (default auto: looks for @motion-canvas/)
+  --props JSON        Remotion input props, an object (default: the composition's defaultProps)
+  --fonts-dir DIR     folder with the three Inter files (default examples/public/fonts)
+  --sans-font PATH    Motion Canvas sans-serif TTF (default assets/fonts/InterVariable.ttf)
+
+## render, still
+  -o PATH             output file, required; its folder is created
+
+## render
+  --bitrate BPS       1 to 100000000 (default 8000000)
+  --threads N         painting threads, 1 to 64 (default 2; the encoder is the usual bottleneck)
+  --vfr-holds         store still stretches as long frames (default off: constant frame rate)
+  --audio PATH        sound track (default: the project's own)
+  --no-audio          no sound track; wins over --audio
+
+## verify
+  --baseline-dir DIR  reference PNGs (default examples/baseline/frames, Motion Canvas out/mc_frames)
+  --out-dir DIR       painted PNGs (default out/blood_frames, Motion Canvas the baseline folder)
+
+## guide
+  --json              list: {"topics":[{"topic","summary"}]}; topic: {"topic","summary","body"}
+
+## Bitrate cap
+More than 100 Mbps is refused: extreme values can panic macOS inside the hardware encoder.
+Size in MB is about bitrate / 8000000 * seconds: 60 MB per minute by default.
+
+## Font resolution
+  Remotion     Inter_400Regular.ttf, Inter_600SemiBold.ttf, Inter_800ExtraBold.ttf in --fonts-dir;
+               Motion Canvas needs the folder too
+  Sans         --sans-font, else assets/fonts/InterVariable.ttf
+  Mono         JetBrainsMonoNLNerdFont, JetBrainsMonoNL, JetBrainsMonoNerdFont, JetBrainsMono: the
+               first with Regular, Medium, SemiBold and Bold TTFs in ~/Library/Fonts, then in
+               /Library/Fonts; else Courier New
+  Serif        STIX Two Text, else Georgia
+Default paths are relative to the current folder.
+
+## Exit codes
+  0   done; verify exits 0 whatever the SSIM is
+  1   anything else, with `hgb: <reason>` on stderr
+  101 a bug in hgb: please report it
+
+See also: hgb <command> --help | hgb guide troubleshooting
+"#
+
+priv const GUIDE_ARCHITECTURE: str = r#"# Architecture
+
+  Remotion .tsx                    Motion Canvas .tsx
+       |  js/bundle.mjs                 |  js/mc/bundle.mjs       bun: bundle + shims
+       v                                v
+  +-----------------------------------------------+
+  |  QuickJS-NG, embedded C, one JS thread        |
+  +-----------------------------------------------+
+       |  SIR1: styled node tree        |  DLR1: draw list
+       v                                |
+  pkg/scene_layout: flex, text          |  (laid out in JS, text measured by CoreText)
+       |                                |
+       v                                v
+  +-----------------------------------------------+
+  |  pkg/raster: Blood SIMD rasterizer, N threads |
+  +-----------------------------------------------+
+       v
+  VideoToolbox H.264 + AudioToolbox AAC + MP4 muxer (csrc/video_enc.c)
+
+## SIR1 and DLR1
+Little-endian binary formats with a 20-byte header (magic, version, size, count).
+  SIR1   nodes with resolved styles, parents first; Blood does the layout
+  DLR1   rects, circles, paths, text runs, gradients, layers, clips and blurs in canvas pixels
+Equal pictures give equal bytes, so a held frame is found by comparing buffers and never painted.
+
+## Threads
+JS thread -> jobs -> painters (--threads) -> encoder, in frame order. A fixed set of canvases goes
+around, so memory does not grow with the length of the video.
+
+## Layout
+  main.blood          arguments, commands and their help
+  src/                guide, C services (native), fonts and painting (paint), threads (pipeline)
+  pkg/scene_layout/   SIR1 decoder, flex and text layout
+  pkg/raster/         DLR1 decoder, rasterizer, fonts, PNG, SSIM
+  csrc/               C bridges: qjs_bridge (Remotion), mc_bridge (Motion Canvas), video_enc
+  js/                 Remotion shim and bundler; js/mc/ is the Motion Canvas runtime
+  vendor/quickjs/     QuickJS-NG
+  docs/               CONTRACT.md (SIR1, C bridges), MOTION_CANVAS_CONTRACT.md (DLR1)
+
+## Working on hgb
+  blood check && blood lint && blood test --release
+  blood build hgb.main --release --opt 3 --lto thin -o out/hgb
+
+See also: hgb guide remotion | hgb guide motion-canvas
+"#
+
+priv const GUIDE_TROUBLESHOOTING: str = r#"# Troubleshooting
+
+Errors go to stderr as `hgb: <reason>` with exit code 1.
+
+## Starting up
+  Module not found "js/bundle.mjs"
+  examples/public/fonts/... or assets/fonts/...: No such file or directory
+      Run hgb from the repository root: the bundler and the default fonts are relative to it.
+      Elsewhere, pass a ready .js bundle with absolute --fonts-dir and --sans-font.
+  bun: No such file or directory
+      Install Bun (https://bun.sh) and check `bun --version`. Only .ts and .tsx entries need it.
+  no composition "X"; the bundle has: ...
+      Use one of the ids it names, or run `hgb list <entry>`.
+  Wrong engine picked
+      Detection looks for @motion-canvas/ in the entry file itself. Pass --engine motion-canvas.
+
+## Unsupported features
+  Unsupported style textAlign: "center"
+      Outside the CSS subset, see `hgb guide remotion`. Center with a flex box instead.
+  Unsupported element <img>, className is not supported
+      Use text and box elements with inline styles.
+  No matching export ... for import "Img"
+      hgb does not have that API or node, see `hgb guide remotion` or `hgb guide motion-canvas`.
+  "@remotion/..." is not supported by the native renderer
+      Only remotion, @remotion/fonts, @motion-canvas/core and @motion-canvas/2d are there.
+  State updates are not supported
+      Derive everything from useCurrentFrame().
+
+## Wrong picture
+  Motion Canvas background is black
+      view.fill(...) is not painted. Add <Rect size={[1920, 1080]} fill={'#101820'} /> first, or set
+      `background` in project.meta.
+  Text has another font or wraps elsewhere
+      Remotion text is always Inter. Motion Canvas has one sans, one mono and one serif family: give
+      your sans TTF with --sans-font, and install all four JetBrains Mono weights for mono.
+  Scenes run through without waiting
+      waitUntil() reads the scene's .meta file; an event missing there does not wait.
+
+## Output
+  The MP4 is too large
+      Size follows --bitrate: 8 Mbps is about 60 MB per minute. Slides often look fine with
+      --bitrate 2000000, and --vfr-holds shrinks still stretches.
+  --bitrate must be in 1..=100000000
+      The cap protects the hardware encoder. The value is in bits per second.
+  An editor or player dislikes the file
+      --vfr-holds makes the frame rate variable. Render without it.
+  invalid size WxH
+      H.264 needs even sizes from 2 to 16384.
+  audio has 6 channels
+      Mix the track down to stereo first.
+
+See also: hgb guide cli | hgb <command> --help
+"#

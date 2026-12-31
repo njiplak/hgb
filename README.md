@@ -84,7 +84,17 @@ blood build hgb.main --release --opt 3 --lto thin -o out/hgb
 
 ## Quickstart
 
-Run `hgb` from the repository root: it finds its bundler and fonts there.
+The documentation is built into the binary, so it works offline and from any folder:
+
+```sh
+./out/hgb guide              # start here: quickstart, workflow, key flags
+./out/hgb guide list         # all topics: remotion, motion-canvas, cli, troubleshooting, ...
+./out/hgb render --help      # options, defaults and examples of a command
+```
+
+Scripts and AI agents can add `--json` to `hgb guide <topic>` and `hgb guide list`.
+
+Run everything else from the repository root: `hgb` finds its bundler and fonts there.
 
 ```sh
 # What is in a project?
@@ -111,7 +121,7 @@ Run `hgb` from the repository root: it finds its bundler and fonts there.
 | `--threads N` | Painting threads (default 2: the encoder is usually the bottleneck) |
 | `--engine NAME` | `remotion` or `motion-canvas`, when detection from the entry point is wrong |
 
-Run `hgb` without arguments for the rest.
+`hgb <command> --help` and `hgb guide cli` have the rest.
 
 ## What works
 

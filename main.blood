@@ -1,15 +1,72 @@
 namespace hgb
 
+/// The same as in `package.blood`.
+priv const VERSION: str = "0.1.0"
+
 priv const USAGE: str = r#"hgb: renders Remotion and Motion Canvas projects without a browser
 
-  hgb render <entry> <composition> -o out.mp4 [render options]
-  hgb still  <entry> <composition> <frame> -o out.png
-  hgb list   <entry>
-  hgb verify <entry> [--baseline-dir DIR] [--out-dir DIR]
+New here? Run `hgb guide`: quickstart and workflow, built in and offline.
+
+  hgb render <entry> <composition> -o out.mp4          render a video
+  hgb still  <entry> <composition> <frame> -o out.png  render one frame
+  hgb list   <entry>                                   list compositions
+  hgb verify <entry>                                   compare keyframes with reference PNGs
+  hgb guide  [topic|list]                              read the built-in documentation
 
 <entry> is a .ts/.tsx entry point (bundled with bun; run from the repository root)
-or a .js bundle built by js/bundle.mjs or js/mc/bundle.mjs. The compositions of a
-Motion Canvas project are the project itself and each of its scenes.
+or a .js bundle built by js/bundle.mjs or js/mc/bundle.mjs.
+
+  hgb <command> --help    options, defaults and examples
+  hgb guide list          all topics
+  hgb --version           version
+"#
+
+priv const RENDER_HELP: str = r#"usage: hgb render <entry> <composition> -o <out.mp4> [options]
+
+Renders a whole composition to an H.264 MP4. `hgb list <entry>` shows the compositions.
+
+  -o PATH           output file (required); its folder is created
+  --bitrate BPS     video bitrate, at most 100000000 (default: 8000000)
+  --threads N       painting threads, 1 to 64 (default: 2)
+  --vfr-holds       store still stretches as long frames: faster and smaller (default: off)
+  --audio PATH      sound track (default: the project's own)
+  --no-audio        no sound track
+  --engine NAME     auto, remotion or motion-canvas (default: auto, from the entry)
+  --props JSON      Remotion input props (default: the composition's defaultProps)
+  --fonts-dir DIR   folder with the Inter TTFs (default: examples/public/fonts)
+  --sans-font PATH  sans-serif TTF for Motion Canvas, static or variable
+                    (default: assets/fonts/InterVariable.ttf)
+
+Examples:
+  hgb render examples/src/index.ts HelloMotion -o out/hello.mp4
+  hgb render examples/src/index.ts SlidesCaptions --props '{"durationInSeconds":5}' --bitrate 4000000 -o out/slides.mp4
+  hgb render js/fixtures/mc/project.ts mc-fixture -o out/mc.mp4 --vfr-holds
+
+See also: hgb guide cli
+"#
+
+priv const STILL_HELP: str = r#"usage: hgb still <entry> <composition> <frame> -o <out.png> [options]
+
+Renders one frame to a PNG. Frames count from 0.
+
+  -o PATH           output file (required); its folder is created
+  --engine NAME     auto, remotion or motion-canvas (default: auto, from the entry)
+  --props JSON      Remotion input props (default: the composition's defaultProps)
+  --fonts-dir DIR   folder with the Inter TTFs (default: examples/public/fonts)
+  --sans-font PATH  sans-serif TTF for Motion Canvas, static or variable
+                    (default: assets/fonts/InterVariable.ttf)
+
+Examples:
+  hgb still examples/src/index.ts HelloMotion 75 -o out/hello.png
+  hgb still js/fixtures/mc/project.ts second 5 -o out/second.png
+
+See also: hgb guide cli
+"#
+
+priv const LIST_HELP: str = r#"usage: hgb list <entry> [options]
+
+Lists the compositions with their size, frame rate and length. Those of a Motion Canvas
+project are the project itself and each of its scenes.
 
   --engine NAME     auto, remotion or motion-canvas (default: auto, from the entry)
   --props JSON      Remotion input props (default: the composition's defaultProps)
@@ -17,17 +74,66 @@ Motion Canvas project are the project itself and each of its scenes.
   --sans-font PATH  sans-serif TTF for Motion Canvas, static or variable
                     (default: assets/fonts/InterVariable.ttf)
 
-Render options:
-  --bitrate BPS     video bitrate, at most 100000000 (default: 8000000)
-  --threads N       painting threads
-  --vfr-holds       store still stretches as long frames: faster and smaller
-  --audio PATH      sound track (default: the project's own)
-  --no-audio        no sound track
+Examples:
+  hgb list examples/src/index.ts
+  hgb list examples/src/index.ts --props '{"durationInSeconds":60}'
+  hgb list js/fixtures/mc/project.ts
 
-verify compares keyframes with reference PNGs: Remotion's own <id>/frame-NNNN.png
-of the examples, or for Motion Canvas every ref_<scene>_f<NNNNN>.png in the
-baseline folder, with frames counted from the start of the project.
+See also: hgb guide cli
 "#
+
+priv const VERIFY_HELP: str = r#"usage: hgb verify <entry> [--baseline-dir DIR] [--out-dir DIR] [options]
+
+Paints keyframes and prints their SSIM and color differences against reference PNGs. It only
+reports: a low SSIM does not change the exit code.
+
+Remotion compares the examples with <id>/frame-<NNNN>.png. Motion Canvas compares every
+ref_<scene>_f<NNNNN>.png, with frames counted from the start of the project.
+
+  --baseline-dir DIR  reference PNGs
+                      (default: examples/baseline/frames, or out/mc_frames for Motion Canvas)
+  --out-dir DIR       where the painted PNGs go
+                      (default: out/blood_frames, or the baseline folder for Motion Canvas)
+  --engine NAME       auto, remotion or motion-canvas (default: auto, from the entry)
+  --props JSON        Remotion input props (default: the composition's defaultProps)
+  --fonts-dir DIR     folder with the Inter TTFs (default: examples/public/fonts)
+  --sans-font PATH    sans-serif TTF for Motion Canvas, static or variable
+                      (default: assets/fonts/InterVariable.ttf)
+
+Examples:
+  hgb verify examples/src/index.ts
+  hgb verify examples/src/index.ts --out-dir out/check
+  hgb verify path/to/project.ts --baseline-dir out/refs --out-dir out/check
+
+See also: hgb guide remotion, hgb guide motion-canvas
+"#
+
+priv const GUIDE_HELP: str = r#"usage: hgb guide [topic|list] [--json]
+
+Prints the built-in documentation. It works offline and from any folder.
+
+  topic     overview, remotion, motion-canvas, cli, architecture or troubleshooting
+            (default: overview)
+  list      every topic with a one-line summary
+  --json    JSON for tools: {"topics":[...]} for list, or {"topic","summary","body"}
+
+Examples:
+  hgb guide
+  hgb guide motion-canvas
+  hgb guide list --json
+"#
+
+/// What `hgb <cmd> --help` prints; none for an unknown command.
+priv fn command_help(cmd: str) -> Option<str> {
+    match cmd {
+        "render" => .Some(RENDER_HELP.clone()),
+        "still" => .Some(STILL_HELP.clone()),
+        "list" => .Some(LIST_HELP.clone()),
+        "verify" => .Some(VERIFY_HELP.clone()),
+        "guide" => .Some(GUIDE_HELP.clone()),
+        _ => .None,
+    }
+}
 
 priv const BUN: str = "bun"
 
@@ -44,6 +150,9 @@ priv struct Args {
     audio: str = "",
     no_audio: bool = false,
     vfr_holds: bool = false,
+    help: bool = false,
+    version: bool = false,
+    json: bool = false,
     bitrate_bps: u32 = 0,
     workers: u64 = DEFAULT_WORKERS,
 }
@@ -58,6 +167,9 @@ priv fn parse_args(argv: [str]) -> Args fails { AppError } {
             a.words.push(arg.clone())
             continue
         }
+        if arg == "--help" || arg == "-h" { a.help = true; continue }
+        if arg == "--version" || arg == "-V" { a.version = true; continue }
+        if arg == "--json" { a.json = true; continue }
         if arg == "--no-audio" { a.no_audio = true; continue }
         if arg == "--vfr-holds" { a.vfr_holds = true; continue }
         if i == argv.len() { fail AppError { text: "$arg needs a value" } }
@@ -236,23 +348,38 @@ priv fn run_verify(a: Args, js: JsEngine, fonts: Fonts) needs { Qjs, Mc, std.sys
     }
 }
 
+/// Checks the command line. The text to print for help, the version and the guide, which need no
+/// project; none when there is a project to open.
+priv fn answer(a: Args) -> Option<str> fails { AppError } {
+    if a.version { return .Some("hgb $VERSION\n") }
+    if a.words.is_empty() { return .Some(USAGE.clone()) }
+    let cmd = a.words[0].clone()
+    let help = command_help(cmd) ?? fail AppError { text: "unknown command \"$cmd\"\n\n$USAGE" }
+    if a.help { return .Some(help) }
+    if a.json && cmd != "guide" { fail AppError { text: "--json only works with hgb guide" } }
+    let (least, most) = match cmd {
+        "render" => (3u64, 3u64),
+        "still" => (4u64, 4u64),
+        "guide" => (1u64, 2u64),
+        _ => (2u64, 2u64),
+    }
+    if a.words.len() < least || a.words.len() > most { fail AppError { text: "wrong number of arguments for $cmd\n\n$help" } }
+    if cmd == "guide" { return .Some(guide_text(if a.words.len() == 2 { a.words[1].clone() } else { "overview" }, a.json)?) }
+    if least > 2 && a.out.is_empty() { fail AppError { text: "$cmd needs -o <file>" } }
+    .None
+}
+
 priv fn run(argv: [str]) needs { Qjs, Mc, VideoEnc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { AppError, std.sys.IoError } {
     let a = parse_args(argv)?
-    if a.words.is_empty() { fail AppError { text: USAGE.clone() } }
-    let cmd = a.words[0].clone()
-    let want: u64 = match cmd {
-        "render" => 3,
-        "still" => 4,
-        "list" | "verify" => 2,
-        _ => fail AppError { text: "unknown command \"$cmd\"\n\n$USAGE" },
+    if answer(a)? is .Some(text) {
+        std.sys.Stdio.write_out(text)?
+        return
     }
-    if a.words.len() != want { fail AppError { text: "wrong number of arguments for $cmd\n\n$USAGE" } }
-    if want > 2 && a.out.is_empty() { fail AppError { text: "$cmd needs -o <file>" } }
     let (code, engine) = load_code(a.words[1], a.engine)?
     let fonts = Fonts.load(a.fonts_dir, engine, a.sans_font)?
     let js = JsEngine.open(code, engine, fonts.faces)?
     defer JsEngine.close(move js)
-    match cmd {
+    match a.words[0] {
         "render" => run_render(a, js, fonts)?,
         "still" => run_still(a, js, fonts)?,
         "list" => run_list(a, js)?,
