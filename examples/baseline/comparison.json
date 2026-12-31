@@ -1,0 +1,2177 @@
+{
+  "startedAt": "2026-12-31T04:10:34.781Z",
+  "finishedAt": "2026-12-31T04:21:46.739Z",
+  "machine": {
+    "macOS": "27.2",
+    "cpu": "Apple M5",
+    "cpuCores": 10,
+    "memoryMb": 16384,
+    "powerSource": "Battery Power",
+    "node": "v26.15.1",
+    "bun": "1.4.5",
+    "remotion": "4.0.552",
+    "blood": "blood 0.0.27 (#fcb6d629, store vintage #b6a0044a)",
+    "hgb": "hgb 0.1.0",
+    "powerSourceAtEnd": "Battery Power"
+  },
+  "method": {
+    "order": "one session; every round runs each variant once, in the reverse order of the round before",
+    "pauseBeforeEachRunMs": 4000,
+    "remotionConcurrency": 5,
+    "loadAverageAtStart": [
+      3.4,
+      5.15,
+      4.05
+    ],
+    "loadAverageAtEnd": [
+      4.32,
+      4.1,
+      3.85
+    ],
+    "render": "wall time of the whole command on a prebuilt bundle, after one untimed render each",
+    "largestProcessRssMb": "/usr/bin/time -l: the largest single process. For hgb that is hgb itself",
+    "treeRssMb": "peak RSS summed over the command's process tree, sampled every ~200 ms; shared pages count once per process",
+    "encoderServiceRssMb": "peak summed RSS of macOS's VTEncoderXPCService processes, whoever uses them; in no other number",
+    "quality": "keyframes decoded from the MP4 against Remotion's lossless PNGs, with the SSIM of hgb verify"
+  },
+  "bundle": {
+    "hgb": {
+      "wallMs": {
+        "median": 29.2,
+        "min": 19.7,
+        "max": 35.1
+      },
+      "largestProcessRssMb": {
+        "median": 39,
+        "min": 38.9,
+        "max": 39.1
+      },
+      "treeRssMb": {
+        "median": 1.8,
+        "min": 1.8,
+        "max": 1.8
+      },
+      "encoderServiceRssMb": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "runs": [
+        {
+          "wallMs": 35.1,
+          "largestProcessRssMb": 39.1,
+          "treeRssMb": 1.8,
+          "encoderServiceRssMb": 0
+        },
+        {
+          "wallMs": 29.2,
+          "largestProcessRssMb": 39,
+          "treeRssMb": 1.8,
+          "encoderServiceRssMb": 0
+        },
+        {
+          "wallMs": 19.7,
+          "largestProcessRssMb": 38.9,
+          "treeRssMb": 1.8,
+          "encoderServiceRssMb": 0
+        }
+      ]
+    },
+    "remotion-no-cache": {
+      "wallMs": {
+        "median": 3264.9,
+        "min": 3216.5,
+        "max": 3356.2
+      },
+      "largestProcessRssMb": {
+        "median": 1277.7,
+        "min": 930.6,
+        "max": 1284
+      },
+      "treeRssMb": {
+        "median": 1299.5,
+        "min": 937.2,
+        "max": 1300
+      },
+      "encoderServiceRssMb": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "runs": [
+        {
+          "wallMs": 3216.5,
+          "largestProcessRssMb": 930.6,
+          "treeRssMb": 937.2,
+          "encoderServiceRssMb": 0
+        },
+        {
+          "wallMs": 3264.9,
+          "largestProcessRssMb": 1284,
+          "treeRssMb": 1300,
+          "encoderServiceRssMb": 0
+        },
+        {
+          "wallMs": 3356.2,
+          "largestProcessRssMb": 1277.7,
+          "treeRssMb": 1299.5,
+          "encoderServiceRssMb": 0
+        }
+      ]
+    },
+    "remotion-cache": {
+      "wallMs": {
+        "median": 1054.1,
+        "min": 1037.3,
+        "max": 1120.9
+      },
+      "largestProcessRssMb": {
+        "median": 700.9,
+        "min": 700,
+        "max": 770.1
+      },
+      "treeRssMb": {
+        "median": 716.8,
+        "min": 685.3,
+        "max": 723.6
+      },
+      "encoderServiceRssMb": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "runs": [
+        {
+          "wallMs": 1120.9,
+          "largestProcessRssMb": 700.9,
+          "treeRssMb": 716.8,
+          "encoderServiceRssMb": 0
+        },
+        {
+          "wallMs": 1037.3,
+          "largestProcessRssMb": 700,
+          "treeRssMb": 685.3,
+          "encoderServiceRssMb": 0
+        },
+        {
+          "wallMs": 1054.1,
+          "largestProcessRssMb": 770.1,
+          "treeRssMb": 723.6,
+          "encoderServiceRssMb": 0
+        }
+      ]
+    }
+  },
+  "coldHelloMotion": {
+    "remotion": {
+      "wallMs": {
+        "median": 5608.1,
+        "min": 5451.8,
+        "max": 5845
+      },
+      "largestProcessRssMb": {
+        "median": 1293.7,
+        "min": 1274.5,
+        "max": 1298.9
+      },
+      "treeRssMb": {
+        "median": 3255.7,
+        "min": 3190.3,
+        "max": 3328.7
+      },
+      "encoderServiceRssMb": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "runs": [
+        {
+          "wallMs": 5845,
+          "largestProcessRssMb": 1293.7,
+          "treeRssMb": 3255.7,
+          "encoderServiceRssMb": 0
+        },
+        {
+          "wallMs": 5608.1,
+          "largestProcessRssMb": 1274.5,
+          "treeRssMb": 3190.3,
+          "encoderServiceRssMb": 0
+        },
+        {
+          "wallMs": 5451.8,
+          "largestProcessRssMb": 1298.9,
+          "treeRssMb": 3328.7,
+          "encoderServiceRssMb": 0
+        }
+      ]
+    },
+    "hgb": {
+      "wallMs": {
+        "median": 684.9,
+        "min": 679.7,
+        "max": 688.3
+      },
+      "largestProcessRssMb": {
+        "median": 110.9,
+        "min": 110.9,
+        "max": 111
+      },
+      "treeRssMb": {
+        "median": 111.3,
+        "min": 111.3,
+        "max": 111.8
+      },
+      "encoderServiceRssMb": {
+        "median": 18.8,
+        "min": 18.7,
+        "max": 19
+      },
+      "runs": [
+        {
+          "wallMs": 679.7,
+          "largestProcessRssMb": 110.9,
+          "treeRssMb": 111.3,
+          "encoderServiceRssMb": 18.8,
+          "painted": 150,
+          "held": 0
+        },
+        {
+          "wallMs": 684.9,
+          "largestProcessRssMb": 110.9,
+          "treeRssMb": 111.3,
+          "encoderServiceRssMb": 19,
+          "painted": 150,
+          "held": 0
+        },
+        {
+          "wallMs": 688.3,
+          "largestProcessRssMb": 111,
+          "treeRssMb": 111.8,
+          "encoderServiceRssMb": 18.7,
+          "painted": 150,
+          "held": 0
+        }
+      ]
+    }
+  },
+  "compositions": {
+    "HelloMotion": {
+      "frames": 150,
+      "seconds": 5,
+      "variants": {
+        "remotion": {
+          "wallMs": {
+            "median": 2377.9,
+            "min": 2347,
+            "max": 2574.2
+          },
+          "largestProcessRssMb": {
+            "median": 736.1,
+            "min": 736.1,
+            "max": 736.2
+          },
+          "treeRssMb": {
+            "median": 2200.8,
+            "min": 2192.2,
+            "max": 2211.3
+          },
+          "encoderServiceRssMb": {
+            "median": 0,
+            "min": 0,
+            "max": 0
+          },
+          "runs": [
+            {
+              "wallMs": 2574.2,
+              "largestProcessRssMb": 736.1,
+              "treeRssMb": 2192.2,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2567,
+              "largestProcessRssMb": 736.2,
+              "treeRssMb": 2200.8,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2347,
+              "largestProcessRssMb": 736.2,
+              "treeRssMb": 2211.3,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2377.9,
+              "largestProcessRssMb": 736.1,
+              "treeRssMb": 2203.2,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2363,
+              "largestProcessRssMb": 736.1,
+              "treeRssMb": 2199,
+              "encoderServiceRssMb": 0
+            }
+          ],
+          "framesPerSecond": 63.1,
+          "mp4Bytes": 677093,
+          "averageKbps": 1083,
+          "quality": {
+            "ssim": {
+              "median": 0.99741,
+              "min": 0.997049,
+              "max": 0.997685
+            },
+            "mae": {
+              "median": 0.544,
+              "min": 0.493,
+              "max": 0.594
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.997049,
+                "mae": 0.493,
+                "otherMatrixMae": 1.653
+              },
+              {
+                "frame": 30,
+                "ssim": 0.997218,
+                "mae": 0.566,
+                "otherMatrixMae": 1.694
+              },
+              {
+                "frame": 75,
+                "ssim": 0.997685,
+                "mae": 0.522,
+                "otherMatrixMae": 1.707
+              },
+              {
+                "frame": 149,
+                "ssim": 0.997601,
+                "mae": 0.594,
+                "otherMatrixMae": 1.755
+              }
+            ]
+          }
+        },
+        "remotion-all-cores": {
+          "wallMs": {
+            "median": 2635.2,
+            "min": 2060.8,
+            "max": 2792.6
+          },
+          "largestProcessRssMb": {
+            "median": 790.6,
+            "min": 782.2,
+            "max": 790.8
+          },
+          "treeRssMb": {
+            "median": 3256.3,
+            "min": 2999.3,
+            "max": 3269.7
+          },
+          "encoderServiceRssMb": {
+            "median": 0,
+            "min": 0,
+            "max": 0
+          },
+          "runs": [
+            {
+              "wallMs": 2792.6,
+              "largestProcessRssMb": 782.2,
+              "treeRssMb": 2999.3,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2635.2,
+              "largestProcessRssMb": 790.5,
+              "treeRssMb": 3269.7,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2365.3,
+              "largestProcessRssMb": 790.6,
+              "treeRssMb": 3264.7,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2728.6,
+              "largestProcessRssMb": 790.8,
+              "treeRssMb": 3244.2,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2060.8,
+              "largestProcessRssMb": 790.6,
+              "treeRssMb": 3256.3,
+              "encoderServiceRssMb": 0
+            }
+          ],
+          "framesPerSecond": 56.9,
+          "mp4Bytes": 677093,
+          "averageKbps": 1083,
+          "quality": {
+            "ssim": {
+              "median": 0.99741,
+              "min": 0.997049,
+              "max": 0.997685
+            },
+            "mae": {
+              "median": 0.544,
+              "min": 0.493,
+              "max": 0.594
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.997049,
+                "mae": 0.493,
+                "otherMatrixMae": 1.653
+              },
+              {
+                "frame": 30,
+                "ssim": 0.997218,
+                "mae": 0.566,
+                "otherMatrixMae": 1.694
+              },
+              {
+                "frame": 75,
+                "ssim": 0.997685,
+                "mae": 0.522,
+                "otherMatrixMae": 1.707
+              },
+              {
+                "frame": 149,
+                "ssim": 0.997601,
+                "mae": 0.594,
+                "otherMatrixMae": 1.755
+              }
+            ]
+          }
+        },
+        "hgb": {
+          "wallMs": {
+            "median": 669.2,
+            "min": 652.3,
+            "max": 676.9
+          },
+          "largestProcessRssMb": {
+            "median": 110.6,
+            "min": 110.4,
+            "max": 110.9
+          },
+          "treeRssMb": {
+            "median": 111.1,
+            "min": 110.7,
+            "max": 111.4
+          },
+          "encoderServiceRssMb": {
+            "median": 18.9,
+            "min": 18.9,
+            "max": 19.2
+          },
+          "runs": [
+            {
+              "wallMs": 676.9,
+              "largestProcessRssMb": 110.6,
+              "treeRssMb": 111,
+              "encoderServiceRssMb": 18.9,
+              "painted": 150,
+              "held": 0
+            },
+            {
+              "wallMs": 669.2,
+              "largestProcessRssMb": 110.8,
+              "treeRssMb": 111.2,
+              "encoderServiceRssMb": 18.9,
+              "painted": 150,
+              "held": 0
+            },
+            {
+              "wallMs": 652.3,
+              "largestProcessRssMb": 110.9,
+              "treeRssMb": 111.4,
+              "encoderServiceRssMb": 19.2,
+              "painted": 150,
+              "held": 0
+            },
+            {
+              "wallMs": 657.5,
+              "largestProcessRssMb": 110.4,
+              "treeRssMb": 110.7,
+              "encoderServiceRssMb": 18.9,
+              "painted": 150,
+              "held": 0
+            },
+            {
+              "wallMs": 671.4,
+              "largestProcessRssMb": 110.6,
+              "treeRssMb": 111.1,
+              "encoderServiceRssMb": 18.9,
+              "painted": 150,
+              "held": 0
+            }
+          ],
+          "framesPerSecond": 224.1,
+          "mp4Bytes": 1176312,
+          "averageKbps": 1882,
+          "quality": {
+            "ssim": {
+              "median": 0.994036,
+              "min": 0.99377,
+              "max": 0.997462
+            },
+            "mae": {
+              "median": 0.92,
+              "min": 0.802,
+              "max": 0.946
+            },
+            "codecOnlySsim": {
+              "median": 0.999345,
+              "min": 0.999239,
+              "max": 0.999516
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.997462,
+                "mae": 0.946,
+                "otherMatrixMae": 2.022,
+                "againstOwnPainting": {
+                  "ssim": 0.999516,
+                  "mae": 0.886
+                }
+              },
+              {
+                "frame": 30,
+                "ssim": 0.99428,
+                "mae": 0.802,
+                "otherMatrixMae": 2.029,
+                "againstOwnPainting": {
+                  "ssim": 0.999239,
+                  "mae": 0.516
+                }
+              },
+              {
+                "frame": 75,
+                "ssim": 0.99377,
+                "mae": 0.919,
+                "otherMatrixMae": 2.003,
+                "againstOwnPainting": {
+                  "ssim": 0.999357,
+                  "mae": 0.552
+                }
+              },
+              {
+                "frame": 149,
+                "ssim": 0.993793,
+                "mae": 0.921,
+                "otherMatrixMae": 2.011,
+                "againstOwnPainting": {
+                  "ssim": 0.999333,
+                  "mae": 0.546
+                }
+              }
+            ]
+          }
+        },
+        "vfr": {
+          "wallMs": {
+            "median": 652.6,
+            "min": 642.7,
+            "max": 670.5
+          },
+          "largestProcessRssMb": {
+            "median": 110.6,
+            "min": 110.4,
+            "max": 110.7
+          },
+          "treeRssMb": {
+            "median": 110.9,
+            "min": 110.7,
+            "max": 111.1
+          },
+          "encoderServiceRssMb": {
+            "median": 19.1,
+            "min": 18.9,
+            "max": 19.3
+          },
+          "runs": [
+            {
+              "wallMs": 642.7,
+              "largestProcessRssMb": 110.4,
+              "treeRssMb": 110.7,
+              "encoderServiceRssMb": 19.2,
+              "painted": 150,
+              "held": 0
+            },
+            {
+              "wallMs": 670.5,
+              "largestProcessRssMb": 110.7,
+              "treeRssMb": 111.1,
+              "encoderServiceRssMb": 18.9,
+              "painted": 150,
+              "held": 0
+            },
+            {
+              "wallMs": 645.6,
+              "largestProcessRssMb": 110.5,
+              "treeRssMb": 110.7,
+              "encoderServiceRssMb": 19.3,
+              "painted": 150,
+              "held": 0
+            },
+            {
+              "wallMs": 652.6,
+              "largestProcessRssMb": 110.6,
+              "treeRssMb": 110.9,
+              "encoderServiceRssMb": 19.1,
+              "painted": 150,
+              "held": 0
+            },
+            {
+              "wallMs": 669.4,
+              "largestProcessRssMb": 110.6,
+              "treeRssMb": 111.1,
+              "encoderServiceRssMb": 19,
+              "painted": 150,
+              "held": 0
+            }
+          ],
+          "framesPerSecond": 229.8,
+          "mp4Bytes": 1176312,
+          "averageKbps": 1882,
+          "quality": {
+            "ssim": {
+              "median": 0.994036,
+              "min": 0.99377,
+              "max": 0.997462
+            },
+            "mae": {
+              "median": 0.92,
+              "min": 0.802,
+              "max": 0.946
+            },
+            "codecOnlySsim": {
+              "median": 0.999345,
+              "min": 0.999239,
+              "max": 0.999516
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.997462,
+                "mae": 0.946,
+                "otherMatrixMae": 2.022,
+                "againstOwnPainting": {
+                  "ssim": 0.999516,
+                  "mae": 0.886
+                }
+              },
+              {
+                "frame": 30,
+                "ssim": 0.99428,
+                "mae": 0.802,
+                "otherMatrixMae": 2.029,
+                "againstOwnPainting": {
+                  "ssim": 0.999239,
+                  "mae": 0.516
+                }
+              },
+              {
+                "frame": 75,
+                "ssim": 0.99377,
+                "mae": 0.919,
+                "otherMatrixMae": 2.003,
+                "againstOwnPainting": {
+                  "ssim": 0.999357,
+                  "mae": 0.552
+                }
+              },
+              {
+                "frame": 149,
+                "ssim": 0.993793,
+                "mae": 0.921,
+                "otherMatrixMae": 2.011,
+                "againstOwnPainting": {
+                  "ssim": 0.999333,
+                  "mae": 0.546
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "SlidesCaptions": {
+      "frames": 300,
+      "seconds": 10,
+      "variants": {
+        "remotion": {
+          "wallMs": {
+            "median": 3590,
+            "min": 3567.4,
+            "max": 3696
+          },
+          "largestProcessRssMb": {
+            "median": 739.1,
+            "min": 736.2,
+            "max": 742.1
+          },
+          "treeRssMb": {
+            "median": 2265.7,
+            "min": 2249.1,
+            "max": 2278.6
+          },
+          "encoderServiceRssMb": {
+            "median": 0,
+            "min": 0,
+            "max": 0
+          },
+          "runs": [
+            {
+              "wallMs": 3696,
+              "largestProcessRssMb": 736.2,
+              "treeRssMb": 2252.8,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 3581.2,
+              "largestProcessRssMb": 742,
+              "treeRssMb": 2265.7,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 3567.4,
+              "largestProcessRssMb": 739.1,
+              "treeRssMb": 2278.6,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 3590,
+              "largestProcessRssMb": 742.1,
+              "treeRssMb": 2271.6,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 3591.2,
+              "largestProcessRssMb": 736.2,
+              "treeRssMb": 2249.1,
+              "encoderServiceRssMb": 0
+            }
+          ],
+          "framesPerSecond": 83.6,
+          "mp4Bytes": 886223,
+          "averageKbps": 709,
+          "quality": {
+            "ssim": {
+              "median": 0.99954,
+              "min": 0.999188,
+              "max": 0.999949
+            },
+            "mae": {
+              "median": 0.586,
+              "min": 0.36,
+              "max": 0.619
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.999949,
+                "mae": 0.36,
+                "otherMatrixMae": 0.448
+              },
+              {
+                "frame": 45,
+                "ssim": 0.999553,
+                "mae": 0.588,
+                "otherMatrixMae": 0.675
+              },
+              {
+                "frame": 120,
+                "ssim": 0.99954,
+                "mae": 0.472,
+                "otherMatrixMae": 0.578
+              },
+              {
+                "frame": 210,
+                "ssim": 0.999188,
+                "mae": 0.586,
+                "otherMatrixMae": 0.714
+              },
+              {
+                "frame": 299,
+                "ssim": 0.999523,
+                "mae": 0.619,
+                "otherMatrixMae": 0.75
+              }
+            ]
+          }
+        },
+        "remotion-all-cores": {
+          "wallMs": {
+            "median": 2477.5,
+            "min": 2406.6,
+            "max": 2536.2
+          },
+          "largestProcessRssMb": {
+            "median": 796.7,
+            "min": 793.6,
+            "max": 796.7
+          },
+          "treeRssMb": {
+            "median": 3289.4,
+            "min": 3258,
+            "max": 3325.6
+          },
+          "encoderServiceRssMb": {
+            "median": 0,
+            "min": 0,
+            "max": 0
+          },
+          "runs": [
+            {
+              "wallMs": 2477.5,
+              "largestProcessRssMb": 796.7,
+              "treeRssMb": 3258,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2536.2,
+              "largestProcessRssMb": 796.7,
+              "treeRssMb": 3299,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2481.5,
+              "largestProcessRssMb": 796.7,
+              "treeRssMb": 3325.6,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2422.1,
+              "largestProcessRssMb": 796.7,
+              "treeRssMb": 3262,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 2406.6,
+              "largestProcessRssMb": 793.6,
+              "treeRssMb": 3289.4,
+              "encoderServiceRssMb": 0
+            }
+          ],
+          "framesPerSecond": 121.1,
+          "mp4Bytes": 886223,
+          "averageKbps": 709,
+          "quality": {
+            "ssim": {
+              "median": 0.99954,
+              "min": 0.999188,
+              "max": 0.999949
+            },
+            "mae": {
+              "median": 0.586,
+              "min": 0.36,
+              "max": 0.619
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.999949,
+                "mae": 0.36,
+                "otherMatrixMae": 0.448
+              },
+              {
+                "frame": 45,
+                "ssim": 0.999553,
+                "mae": 0.588,
+                "otherMatrixMae": 0.675
+              },
+              {
+                "frame": 120,
+                "ssim": 0.99954,
+                "mae": 0.472,
+                "otherMatrixMae": 0.578
+              },
+              {
+                "frame": 210,
+                "ssim": 0.999188,
+                "mae": 0.586,
+                "otherMatrixMae": 0.714
+              },
+              {
+                "frame": 299,
+                "ssim": 0.999523,
+                "mae": 0.619,
+                "otherMatrixMae": 0.75
+              }
+            ]
+          }
+        },
+        "hgb": {
+          "wallMs": {
+            "median": 1215.2,
+            "min": 1205.2,
+            "max": 1224
+          },
+          "largestProcessRssMb": {
+            "median": 114.1,
+            "min": 113.9,
+            "max": 114.4
+          },
+          "treeRssMb": {
+            "median": 115,
+            "min": 114.7,
+            "max": 115.2
+          },
+          "encoderServiceRssMb": {
+            "median": 20.6,
+            "min": 20.4,
+            "max": 20.9
+          },
+          "runs": [
+            {
+              "wallMs": 1224,
+              "largestProcessRssMb": 114.1,
+              "treeRssMb": 115,
+              "encoderServiceRssMb": 20.6,
+              "painted": 129,
+              "held": 171
+            },
+            {
+              "wallMs": 1206.1,
+              "largestProcessRssMb": 113.9,
+              "treeRssMb": 114.7,
+              "encoderServiceRssMb": 20.4,
+              "painted": 129,
+              "held": 171
+            },
+            {
+              "wallMs": 1220.9,
+              "largestProcessRssMb": 114.4,
+              "treeRssMb": 115.2,
+              "encoderServiceRssMb": 20.9,
+              "painted": 129,
+              "held": 171
+            },
+            {
+              "wallMs": 1205.2,
+              "largestProcessRssMb": 113.9,
+              "treeRssMb": 114.8,
+              "encoderServiceRssMb": 20.6,
+              "painted": 129,
+              "held": 171
+            },
+            {
+              "wallMs": 1215.2,
+              "largestProcessRssMb": 114.3,
+              "treeRssMb": 115.1,
+              "encoderServiceRssMb": 20.9,
+              "painted": 129,
+              "held": 171
+            }
+          ],
+          "framesPerSecond": 246.9,
+          "mp4Bytes": 1826222,
+          "averageKbps": 1461,
+          "quality": {
+            "ssim": {
+              "median": 0.996331,
+              "min": 0.995544,
+              "max": 0.99997
+            },
+            "mae": {
+              "median": 0.971,
+              "min": 0.713,
+              "max": 1.336
+            },
+            "codecOnlySsim": {
+              "median": 0.999822,
+              "min": 0.999575,
+              "max": 0.99997
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.99997,
+                "mae": 1.336,
+                "otherMatrixMae": 1.451,
+                "againstOwnPainting": {
+                  "ssim": 0.99997,
+                  "mae": 1.336
+                }
+              },
+              {
+                "frame": 45,
+                "ssim": 0.996055,
+                "mae": 1.063,
+                "otherMatrixMae": 1.191,
+                "againstOwnPainting": {
+                  "ssim": 0.999575,
+                  "mae": 0.663
+                }
+              },
+              {
+                "frame": 120,
+                "ssim": 0.997619,
+                "mae": 0.971,
+                "otherMatrixMae": 1.105,
+                "againstOwnPainting": {
+                  "ssim": 0.999871,
+                  "mae": 0.44
+                }
+              },
+              {
+                "frame": 210,
+                "ssim": 0.996331,
+                "mae": 0.713,
+                "otherMatrixMae": 0.866,
+                "againstOwnPainting": {
+                  "ssim": 0.999768,
+                  "mae": 0.506
+                }
+              },
+              {
+                "frame": 299,
+                "ssim": 0.995544,
+                "mae": 0.957,
+                "otherMatrixMae": 1.14,
+                "againstOwnPainting": {
+                  "ssim": 0.999822,
+                  "mae": 0.589
+                }
+              }
+            ]
+          }
+        },
+        "vfr": {
+          "wallMs": {
+            "median": 591.5,
+            "min": 584.5,
+            "max": 607.8
+          },
+          "largestProcessRssMb": {
+            "median": 114,
+            "min": 113.8,
+            "max": 114.5
+          },
+          "treeRssMb": {
+            "median": 114.3,
+            "min": 114.1,
+            "max": 114.8
+          },
+          "encoderServiceRssMb": {
+            "median": 19.4,
+            "min": 19.2,
+            "max": 19.6
+          },
+          "runs": [
+            {
+              "wallMs": 590.3,
+              "largestProcessRssMb": 113.8,
+              "treeRssMb": 114.3,
+              "encoderServiceRssMb": 19.4,
+              "painted": 129,
+              "held": 171
+            },
+            {
+              "wallMs": 607.8,
+              "largestProcessRssMb": 114.5,
+              "treeRssMb": 114.8,
+              "encoderServiceRssMb": 19.5,
+              "painted": 129,
+              "held": 171
+            },
+            {
+              "wallMs": 594.5,
+              "largestProcessRssMb": 114.3,
+              "treeRssMb": 114.8,
+              "encoderServiceRssMb": 19.3,
+              "painted": 129,
+              "held": 171
+            },
+            {
+              "wallMs": 591.5,
+              "largestProcessRssMb": 114,
+              "treeRssMb": 114.3,
+              "encoderServiceRssMb": 19.6,
+              "painted": 129,
+              "held": 171
+            },
+            {
+              "wallMs": 584.5,
+              "largestProcessRssMb": 113.8,
+              "treeRssMb": 114.1,
+              "encoderServiceRssMb": 19.2,
+              "painted": 129,
+              "held": 171
+            }
+          ],
+          "framesPerSecond": 507.2,
+          "mp4Bytes": 1486379,
+          "averageKbps": 1189,
+          "quality": {
+            "ssim": {
+              "median": 0.996336,
+              "min": 0.995516,
+              "max": 0.99997
+            },
+            "mae": {
+              "median": 0.965,
+              "min": 0.713,
+              "max": 1.336
+            },
+            "codecOnlySsim": {
+              "median": 0.999798,
+              "min": 0.999555,
+              "max": 0.99997
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.99997,
+                "mae": 1.336,
+                "otherMatrixMae": 1.451,
+                "againstOwnPainting": {
+                  "ssim": 0.99997,
+                  "mae": 1.336
+                }
+              },
+              {
+                "frame": 45,
+                "ssim": 0.996042,
+                "mae": 1.067,
+                "otherMatrixMae": 1.194,
+                "againstOwnPainting": {
+                  "ssim": 0.999555,
+                  "mae": 0.668
+                }
+              },
+              {
+                "frame": 120,
+                "ssim": 0.997631,
+                "mae": 0.965,
+                "otherMatrixMae": 1.099,
+                "againstOwnPainting": {
+                  "ssim": 0.999848,
+                  "mae": 0.433
+                }
+              },
+              {
+                "frame": 210,
+                "ssim": 0.996336,
+                "mae": 0.713,
+                "otherMatrixMae": 0.865,
+                "againstOwnPainting": {
+                  "ssim": 0.999771,
+                  "mae": 0.505
+                }
+              },
+              {
+                "frame": 299,
+                "ssim": 0.995516,
+                "mae": 0.955,
+                "otherMatrixMae": 1.139,
+                "againstOwnPainting": {
+                  "ssim": 0.999798,
+                  "mae": 0.587
+                }
+              }
+            ]
+          }
+        },
+        "remotion-hardware": {
+          "wallMs": {
+            "median": 3612.6,
+            "min": 3590,
+            "max": 3621
+          },
+          "largestProcessRssMb": {
+            "median": 201.1,
+            "min": 200.8,
+            "max": 201.1
+          },
+          "treeRssMb": {
+            "median": 1636.1,
+            "min": 1621,
+            "max": 1641
+          },
+          "encoderServiceRssMb": {
+            "median": 20.9,
+            "min": 20.8,
+            "max": 21
+          },
+          "runs": [
+            {
+              "wallMs": 3610.4,
+              "largestProcessRssMb": 200.8,
+              "treeRssMb": 1627.4,
+              "encoderServiceRssMb": 20.8
+            },
+            {
+              "wallMs": 3590,
+              "largestProcessRssMb": 201.1,
+              "treeRssMb": 1639.2,
+              "encoderServiceRssMb": 20.8
+            },
+            {
+              "wallMs": 3614.3,
+              "largestProcessRssMb": 201.1,
+              "treeRssMb": 1641,
+              "encoderServiceRssMb": 21
+            },
+            {
+              "wallMs": 3612.6,
+              "largestProcessRssMb": 201,
+              "treeRssMb": 1621,
+              "encoderServiceRssMb": 20.9
+            },
+            {
+              "wallMs": 3621,
+              "largestProcessRssMb": 201.1,
+              "treeRssMb": 1636.1,
+              "encoderServiceRssMb": 20.9
+            }
+          ],
+          "framesPerSecond": 83,
+          "mp4Bytes": 3676419,
+          "averageKbps": 2941,
+          "quality": {
+            "ssim": {
+              "median": 0.999877,
+              "min": 0.999753,
+              "max": 0.999956
+            },
+            "mae": {
+              "median": 0.544,
+              "min": 0.382,
+              "max": 1.329
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.999956,
+                "mae": 1.329,
+                "otherMatrixMae": 1.282
+              },
+              {
+                "frame": 45,
+                "ssim": 0.999753,
+                "mae": 0.583,
+                "otherMatrixMae": 0.68
+              },
+              {
+                "frame": 120,
+                "ssim": 0.999934,
+                "mae": 0.382,
+                "otherMatrixMae": 0.499
+              },
+              {
+                "frame": 210,
+                "ssim": 0.99984,
+                "mae": 0.463,
+                "otherMatrixMae": 0.598
+              },
+              {
+                "frame": 299,
+                "ssim": 0.999877,
+                "mae": 0.544,
+                "otherMatrixMae": 0.69
+              }
+            ]
+          }
+        }
+      }
+    },
+    "HgbLaunch": {
+      "frames": 1800,
+      "seconds": 60,
+      "matchedBitrate": {
+        "targetBytes": 3609199,
+        "cfr": {
+          "bitrate": 481227,
+          "bytes": 3544145,
+          "tries": [
+            {
+              "bitrate": 481227,
+              "bytes": 3544145
+            }
+          ]
+        },
+        "vfr": {
+          "bitrate": 481227,
+          "bytes": 3510747,
+          "tries": [
+            {
+              "bitrate": 481227,
+              "bytes": 3510747
+            }
+          ]
+        }
+      },
+      "variants": {
+        "remotion": {
+          "wallMs": {
+            "median": 18517.7,
+            "min": 18496.5,
+            "max": 18716.2
+          },
+          "largestProcessRssMb": {
+            "median": 750.4,
+            "min": 750.3,
+            "max": 750.4
+          },
+          "treeRssMb": {
+            "median": 2402,
+            "min": 2395.5,
+            "max": 2416.2
+          },
+          "encoderServiceRssMb": {
+            "median": 0,
+            "min": 0,
+            "max": 0
+          },
+          "runs": [
+            {
+              "wallMs": 18496.5,
+              "largestProcessRssMb": 750.4,
+              "treeRssMb": 2395.5,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 18517.7,
+              "largestProcessRssMb": 750.3,
+              "treeRssMb": 2402,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 18716.2,
+              "largestProcessRssMb": 750.4,
+              "treeRssMb": 2416.2,
+              "encoderServiceRssMb": 0
+            }
+          ],
+          "framesPerSecond": 97.2,
+          "mp4Bytes": 3609199,
+          "averageKbps": 481,
+          "quality": {
+            "ssim": {
+              "median": 0.999221,
+              "min": 0.997224,
+              "max": 0.999595
+            },
+            "mae": {
+              "median": 0.574,
+              "min": 0.469,
+              "max": 1.07
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.997224,
+                "mae": 0.469,
+                "otherMatrixMae": 1.891
+              },
+              {
+                "frame": 150,
+                "ssim": 0.997351,
+                "mae": 0.583,
+                "otherMatrixMae": 2.334
+              },
+              {
+                "frame": 450,
+                "ssim": 0.999217,
+                "mae": 0.635,
+                "otherMatrixMae": 0.542
+              },
+              {
+                "frame": 750,
+                "ssim": 0.999595,
+                "mae": 0.565,
+                "otherMatrixMae": 1.142
+              },
+              {
+                "frame": 1050,
+                "ssim": 0.999294,
+                "mae": 1.07,
+                "otherMatrixMae": 1.388
+              },
+              {
+                "frame": 1350,
+                "ssim": 0.999225,
+                "mae": 0.583,
+                "otherMatrixMae": 4.453
+              },
+              {
+                "frame": 1600,
+                "ssim": 0.999362,
+                "mae": 0.514,
+                "otherMatrixMae": 0.408
+              },
+              {
+                "frame": 1799,
+                "ssim": 0.997252,
+                "mae": 0.536,
+                "otherMatrixMae": 2.392
+              }
+            ]
+          }
+        },
+        "remotion-all-cores": {
+          "wallMs": {
+            "median": 12408.1,
+            "min": 11813.5,
+            "max": 14843
+          },
+          "largestProcessRssMb": {
+            "median": 805,
+            "min": 804.9,
+            "max": 805
+          },
+          "treeRssMb": {
+            "median": 3601.3,
+            "min": 3566.1,
+            "max": 3611.6
+          },
+          "encoderServiceRssMb": {
+            "median": 0,
+            "min": 0,
+            "max": 0
+          },
+          "runs": [
+            {
+              "wallMs": 11813.5,
+              "largestProcessRssMb": 804.9,
+              "treeRssMb": 3601.3,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 12408.1,
+              "largestProcessRssMb": 805,
+              "treeRssMb": 3611.6,
+              "encoderServiceRssMb": 0
+            },
+            {
+              "wallMs": 14843,
+              "largestProcessRssMb": 805,
+              "treeRssMb": 3566.1,
+              "encoderServiceRssMb": 0
+            }
+          ],
+          "framesPerSecond": 145.1,
+          "mp4Bytes": 3610218,
+          "averageKbps": 481,
+          "quality": {
+            "ssim": {
+              "median": 0.999219,
+              "min": 0.997223,
+              "max": 0.999595
+            },
+            "mae": {
+              "median": 0.574,
+              "min": 0.469,
+              "max": 1.069
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.997223,
+                "mae": 0.469,
+                "otherMatrixMae": 1.892
+              },
+              {
+                "frame": 150,
+                "ssim": 0.997342,
+                "mae": 0.584,
+                "otherMatrixMae": 2.329
+              },
+              {
+                "frame": 450,
+                "ssim": 0.999213,
+                "mae": 0.637,
+                "otherMatrixMae": 0.543
+              },
+              {
+                "frame": 750,
+                "ssim": 0.999595,
+                "mae": 0.565,
+                "otherMatrixMae": 1.142
+              },
+              {
+                "frame": 1050,
+                "ssim": 0.999299,
+                "mae": 1.069,
+                "otherMatrixMae": 1.389
+              },
+              {
+                "frame": 1350,
+                "ssim": 0.999225,
+                "mae": 0.583,
+                "otherMatrixMae": 4.453
+              },
+              {
+                "frame": 1600,
+                "ssim": 0.999362,
+                "mae": 0.514,
+                "otherMatrixMae": 0.408
+              },
+              {
+                "frame": 1799,
+                "ssim": 0.997257,
+                "mae": 0.536,
+                "otherMatrixMae": 2.392
+              }
+            ]
+          }
+        },
+        "hgb": {
+          "wallMs": {
+            "median": 6753.4,
+            "min": 6752.1,
+            "max": 6762.7
+          },
+          "largestProcessRssMb": {
+            "median": 161.2,
+            "min": 160.6,
+            "max": 161.3
+          },
+          "treeRssMb": {
+            "median": 162,
+            "min": 161.4,
+            "max": 162.2
+          },
+          "encoderServiceRssMb": {
+            "median": 20.8,
+            "min": 20.6,
+            "max": 21.1
+          },
+          "runs": [
+            {
+              "wallMs": 6753.4,
+              "largestProcessRssMb": 161.3,
+              "treeRssMb": 162.2,
+              "encoderServiceRssMb": 20.8,
+              "painted": 1496,
+              "held": 304
+            },
+            {
+              "wallMs": 6752.1,
+              "largestProcessRssMb": 160.6,
+              "treeRssMb": 161.4,
+              "encoderServiceRssMb": 20.6,
+              "painted": 1496,
+              "held": 304
+            },
+            {
+              "wallMs": 6762.7,
+              "largestProcessRssMb": 161.2,
+              "treeRssMb": 162,
+              "encoderServiceRssMb": 21.1,
+              "painted": 1496,
+              "held": 304
+            }
+          ],
+          "framesPerSecond": 266.5,
+          "mp4Bytes": 9610202,
+          "averageKbps": 1281,
+          "quality": {
+            "ssim": {
+              "median": 0.99524,
+              "min": 0.990033,
+              "max": 0.997453
+            },
+            "mae": {
+              "median": 1.022,
+              "min": 0.85,
+              "max": 1.218
+            },
+            "codecOnlySsim": {
+              "median": 0.999468,
+              "min": 0.999232,
+              "max": 0.99973
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.997453,
+                "mae": 1.218,
+                "otherMatrixMae": 2.64,
+                "againstOwnPainting": {
+                  "ssim": 0.999494,
+                  "mae": 1.138
+                }
+              },
+              {
+                "frame": 150,
+                "ssim": 0.990033,
+                "mae": 1.186,
+                "otherMatrixMae": 3.042,
+                "againstOwnPainting": {
+                  "ssim": 0.999464,
+                  "mae": 0.516
+                }
+              },
+              {
+                "frame": 450,
+                "ssim": 0.995233,
+                "mae": 0.939,
+                "otherMatrixMae": 1.148,
+                "againstOwnPainting": {
+                  "ssim": 0.999473,
+                  "mae": 0.466
+                }
+              },
+              {
+                "frame": 750,
+                "ssim": 0.990272,
+                "mae": 1.167,
+                "otherMatrixMae": 1.634,
+                "againstOwnPainting": {
+                  "ssim": 0.99973,
+                  "mae": 0.509
+                }
+              },
+              {
+                "frame": 1050,
+                "ssim": 0.995324,
+                "mae": 1.104,
+                "otherMatrixMae": 1.983,
+                "againstOwnPainting": {
+                  "ssim": 0.999414,
+                  "mae": 0.695
+                }
+              },
+              {
+                "frame": 1350,
+                "ssim": 0.996279,
+                "mae": 0.922,
+                "otherMatrixMae": 4.601,
+                "againstOwnPainting": {
+                  "ssim": 0.999232,
+                  "mae": 0.652
+                }
+              },
+              {
+                "frame": 1600,
+                "ssim": 0.995247,
+                "mae": 0.85,
+                "otherMatrixMae": 0.999,
+                "againstOwnPainting": {
+                  "ssim": 0.999696,
+                  "mae": 0.319
+                }
+              },
+              {
+                "frame": 1799,
+                "ssim": 0.992626,
+                "mae": 0.856,
+                "otherMatrixMae": 2.781,
+                "againstOwnPainting": {
+                  "ssim": 0.999433,
+                  "mae": 0.473
+                }
+              }
+            ]
+          }
+        },
+        "matched": {
+          "wallMs": {
+            "median": 6750.4,
+            "min": 6747.5,
+            "max": 6757.4
+          },
+          "largestProcessRssMb": {
+            "median": 160.8,
+            "min": 160.2,
+            "max": 161.3
+          },
+          "treeRssMb": {
+            "median": 161.6,
+            "min": 161,
+            "max": 162.1
+          },
+          "encoderServiceRssMb": {
+            "median": 20.3,
+            "min": 20.2,
+            "max": 20.3
+          },
+          "runs": [
+            {
+              "wallMs": 6747.5,
+              "largestProcessRssMb": 161.3,
+              "treeRssMb": 162.1,
+              "encoderServiceRssMb": 20.2,
+              "painted": 1496,
+              "held": 304
+            },
+            {
+              "wallMs": 6757.4,
+              "largestProcessRssMb": 160.2,
+              "treeRssMb": 161,
+              "encoderServiceRssMb": 20.3,
+              "painted": 1496,
+              "held": 304
+            },
+            {
+              "wallMs": 6750.4,
+              "largestProcessRssMb": 160.8,
+              "treeRssMb": 161.6,
+              "encoderServiceRssMb": 20.3,
+              "painted": 1496,
+              "held": 304
+            }
+          ],
+          "framesPerSecond": 266.7,
+          "mp4Bytes": 3544145,
+          "averageKbps": 473,
+          "quality": {
+            "ssim": {
+              "median": 0.994515,
+              "min": 0.989273,
+              "max": 0.996087
+            },
+            "mae": {
+              "median": 1.173,
+              "min": 0.907,
+              "max": 2.289
+            },
+            "codecOnlySsim": {
+              "median": 0.998536,
+              "min": 0.996848,
+              "max": 0.999375
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.994757,
+                "mae": 2.289,
+                "otherMatrixMae": 3.42,
+                "againstOwnPainting": {
+                  "ssim": 0.996848,
+                  "mae": 2.253
+                }
+              },
+              {
+                "frame": 150,
+                "ssim": 0.989273,
+                "mae": 1.387,
+                "otherMatrixMae": 3.149,
+                "againstOwnPainting": {
+                  "ssim": 0.998334,
+                  "mae": 0.797
+                }
+              },
+              {
+                "frame": 450,
+                "ssim": 0.994969,
+                "mae": 1.098,
+                "otherMatrixMae": 1.3,
+                "againstOwnPainting": {
+                  "ssim": 0.998621,
+                  "mae": 0.7
+                }
+              },
+              {
+                "frame": 750,
+                "ssim": 0.990098,
+                "mae": 1.241,
+                "otherMatrixMae": 1.701,
+                "againstOwnPainting": {
+                  "ssim": 0.999375,
+                  "mae": 0.624
+                }
+              },
+              {
+                "frame": 1050,
+                "ssim": 0.994399,
+                "mae": 1.38,
+                "otherMatrixMae": 2.222,
+                "againstOwnPainting": {
+                  "ssim": 0.99845,
+                  "mae": 1.031
+                }
+              },
+              {
+                "frame": 1350,
+                "ssim": 0.996087,
+                "mae": 0.976,
+                "otherMatrixMae": 4.649,
+                "againstOwnPainting": {
+                  "ssim": 0.999025,
+                  "mae": 0.73
+                }
+              },
+              {
+                "frame": 1600,
+                "ssim": 0.994632,
+                "mae": 1.105,
+                "otherMatrixMae": 1.25,
+                "againstOwnPainting": {
+                  "ssim": 0.998433,
+                  "mae": 0.707
+                }
+              },
+              {
+                "frame": 1799,
+                "ssim": 0.99245,
+                "mae": 0.907,
+                "otherMatrixMae": 2.821,
+                "againstOwnPainting": {
+                  "ssim": 0.999118,
+                  "mae": 0.553
+                }
+              }
+            ]
+          }
+        },
+        "matched-vfr": {
+          "wallMs": {
+            "median": 5658.1,
+            "min": 5657.9,
+            "max": 5665.9
+          },
+          "largestProcessRssMb": {
+            "median": 161,
+            "min": 161,
+            "max": 161.2
+          },
+          "treeRssMb": {
+            "median": 161.9,
+            "min": 161.9,
+            "max": 162
+          },
+          "encoderServiceRssMb": {
+            "median": 20.1,
+            "min": 20.1,
+            "max": 20.3
+          },
+          "runs": [
+            {
+              "wallMs": 5665.9,
+              "largestProcessRssMb": 161,
+              "treeRssMb": 161.9,
+              "encoderServiceRssMb": 20.1,
+              "painted": 1496,
+              "held": 304
+            },
+            {
+              "wallMs": 5658.1,
+              "largestProcessRssMb": 161.2,
+              "treeRssMb": 162,
+              "encoderServiceRssMb": 20.3,
+              "painted": 1496,
+              "held": 304
+            },
+            {
+              "wallMs": 5657.9,
+              "largestProcessRssMb": 161,
+              "treeRssMb": 161.9,
+              "encoderServiceRssMb": 20.1,
+              "painted": 1496,
+              "held": 304
+            }
+          ],
+          "framesPerSecond": 318.1,
+          "mp4Bytes": 3510747,
+          "averageKbps": 468,
+          "quality": {
+            "ssim": {
+              "median": 0.994365,
+              "min": 0.989273,
+              "max": 0.996088
+            },
+            "mae": {
+              "median": 1.188,
+              "min": 0.9,
+              "max": 2.289
+            },
+            "codecOnlySsim": {
+              "median": 0.998477,
+              "min": 0.996848,
+              "max": 0.999442
+            },
+            "frames": [
+              {
+                "frame": 0,
+                "ssim": 0.994757,
+                "mae": 2.289,
+                "otherMatrixMae": 3.42,
+                "againstOwnPainting": {
+                  "ssim": 0.996848,
+                  "mae": 2.253
+                }
+              },
+              {
+                "frame": 150,
+                "ssim": 0.989273,
+                "mae": 1.387,
+                "otherMatrixMae": 3.149,
+                "againstOwnPainting": {
+                  "ssim": 0.998334,
+                  "mae": 0.797
+                }
+              },
+              {
+                "frame": 450,
+                "ssim": 0.994958,
+                "mae": 1.105,
+                "otherMatrixMae": 1.307,
+                "againstOwnPainting": {
+                  "ssim": 0.998614,
+                  "mae": 0.709
+                }
+              },
+              {
+                "frame": 750,
+                "ssim": 0.990113,
+                "mae": 1.238,
+                "otherMatrixMae": 1.698,
+                "againstOwnPainting": {
+                  "ssim": 0.999442,
+                  "mae": 0.617
+                }
+              },
+              {
+                "frame": 1050,
+                "ssim": 0.994285,
+                "mae": 1.402,
+                "otherMatrixMae": 2.248,
+                "againstOwnPainting": {
+                  "ssim": 0.99834,
+                  "mae": 1.061
+                }
+              },
+              {
+                "frame": 1350,
+                "ssim": 0.996088,
+                "mae": 0.978,
+                "otherMatrixMae": 4.65,
+                "againstOwnPainting": {
+                  "ssim": 0.999022,
+                  "mae": 0.732
+                }
+              },
+              {
+                "frame": 1600,
+                "ssim": 0.994445,
+                "mae": 1.138,
+                "otherMatrixMae": 1.282,
+                "againstOwnPainting": {
+                  "ssim": 0.998235,
+                  "mae": 0.75
+                }
+              },
+              {
+                "frame": 1799,
+                "ssim": 0.99251,
+                "mae": 0.9,
+                "otherMatrixMae": 2.815,
+                "againstOwnPainting": {
+                  "ssim": 0.999149,
+                  "mae": 0.546
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "verify": {
+    "ssim": {
+      "median": 0.99569,
+      "min": 0.990443,
+      "max": 1
+    },
+    "frames": [
+      {
+        "id": "HelloMotion",
+        "frame": 0,
+        "ssim": 0.997831,
+        "mae": [
+          0.25,
+          0.25,
+          0.25
+        ],
+        "maxDifference": 1
+      },
+      {
+        "id": "HelloMotion",
+        "frame": 30,
+        "ssim": 0.994932,
+        "mae": [
+          0.436,
+          0.461,
+          0.417
+        ],
+        "maxDifference": 165
+      },
+      {
+        "id": "HelloMotion",
+        "frame": 75,
+        "ssim": 0.994437,
+        "mae": [
+          0.535,
+          0.537,
+          0.5
+        ],
+        "maxDifference": 165
+      },
+      {
+        "id": "HelloMotion",
+        "frame": 149,
+        "ssim": 0.994441,
+        "mae": [
+          0.524,
+          0.532,
+          0.495
+        ],
+        "maxDifference": 164
+      },
+      {
+        "id": "SlidesCaptions",
+        "frame": 0,
+        "ssim": 1,
+        "mae": [
+          0,
+          0,
+          0
+        ],
+        "maxDifference": 0
+      },
+      {
+        "id": "SlidesCaptions",
+        "frame": 45,
+        "ssim": 0.996411,
+        "mae": [
+          0.499,
+          0.481,
+          0.43
+        ],
+        "maxDifference": 147
+      },
+      {
+        "id": "SlidesCaptions",
+        "frame": 120,
+        "ssim": 0.997755,
+        "mae": [
+          0.618,
+          0.602,
+          0.544
+        ],
+        "maxDifference": 137
+      },
+      {
+        "id": "SlidesCaptions",
+        "frame": 210,
+        "ssim": 0.996546,
+        "mae": [
+          0.24,
+          0.293,
+          0.205
+        ],
+        "maxDifference": 128
+      },
+      {
+        "id": "SlidesCaptions",
+        "frame": 299,
+        "ssim": 0.99569,
+        "mae": [
+          0.464,
+          0.438,
+          0.354
+        ],
+        "maxDifference": 147
+      },
+      {
+        "id": "HgbLaunch",
+        "frame": 0,
+        "ssim": 0.997831,
+        "mae": [
+          0.25,
+          0.251,
+          0.25
+        ],
+        "maxDifference": 1
+      },
+      {
+        "id": "HgbLaunch",
+        "frame": 150,
+        "ssim": 0.99056,
+        "mae": [
+          0.814,
+          0.828,
+          0.799
+        ],
+        "maxDifference": 227
+      },
+      {
+        "id": "HgbLaunch",
+        "frame": 450,
+        "ssim": 0.995676,
+        "mae": [
+          0.542,
+          0.557,
+          0.546
+        ],
+        "maxDifference": 232
+      },
+      {
+        "id": "HgbLaunch",
+        "frame": 750,
+        "ssim": 0.990443,
+        "mae": [
+          0.778,
+          0.759,
+          0.693
+        ],
+        "maxDifference": 182
+      },
+      {
+        "id": "HgbLaunch",
+        "frame": 1050,
+        "ssim": 0.995923,
+        "mae": [
+          0.419,
+          0.496,
+          0.462
+        ],
+        "maxDifference": 130
+      },
+      {
+        "id": "HgbLaunch",
+        "frame": 1350,
+        "ssim": 0.997048,
+        "mae": [
+          0.322,
+          0.34,
+          0.351
+        ],
+        "maxDifference": 154
+      },
+      {
+        "id": "HgbLaunch",
+        "frame": 1600,
+        "ssim": 0.995502,
+        "mae": [
+          0.587,
+          0.616,
+          0.606
+        ],
+        "maxDifference": 168
+      },
+      {
+        "id": "HgbLaunch",
+        "frame": 1799,
+        "ssim": 0.993199,
+        "mae": [
+          0.523,
+          0.519,
+          0.503
+        ],
+        "maxDifference": 168
+      }
+    ]
+  }
+}

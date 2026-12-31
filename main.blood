@@ -13,8 +13,8 @@ New here? Run `hgb guide`: quickstart and workflow, built in and offline.
   hgb verify <entry>                                   compare keyframes with reference PNGs
   hgb guide  [topic|list]                              read the built-in documentation
 
-<entry> is a .ts/.tsx entry point (bundled with bun; run from the repository root)
-or a .js bundle built by js/bundle.mjs or js/mc/bundle.mjs.
+<entry> is a .ts/.tsx entry point (bundled with bun, which has to be on PATH)
+or a .js bundle built by js/bundle.mjs or js/mc/bundle.mjs. hgb runs from any folder.
 
   hgb <command> --help    options, defaults and examples
   hgb guide list          all topics
@@ -33,9 +33,9 @@ Renders a whole composition to an H.264 MP4. `hgb list <entry>` shows the compos
   --no-audio        no sound track
   --engine NAME     auto, remotion or motion-canvas (default: auto, from the entry)
   --props JSON      Remotion input props (default: the composition's defaultProps)
-  --fonts-dir DIR   folder with the Inter TTFs (default: examples/public/fonts)
+  --fonts-dir DIR   folder with the Inter TTFs (default: the ones that come with hgb)
   --sans-font PATH  sans-serif TTF for Motion Canvas, static or variable
-                    (default: assets/fonts/InterVariable.ttf)
+                    (default: the Inter that comes with hgb)
 
 Examples:
   hgb render examples/src/index.ts HelloMotion -o out/hello.mp4
@@ -52,9 +52,9 @@ Renders one frame to a PNG. Frames count from 0.
   -o PATH           output file (required); its folder is created
   --engine NAME     auto, remotion or motion-canvas (default: auto, from the entry)
   --props JSON      Remotion input props (default: the composition's defaultProps)
-  --fonts-dir DIR   folder with the Inter TTFs (default: examples/public/fonts)
+  --fonts-dir DIR   folder with the Inter TTFs (default: the ones that come with hgb)
   --sans-font PATH  sans-serif TTF for Motion Canvas, static or variable
-                    (default: assets/fonts/InterVariable.ttf)
+                    (default: the Inter that comes with hgb)
 
 Examples:
   hgb still examples/src/index.ts HelloMotion 75 -o out/hello.png
@@ -70,9 +70,9 @@ project are the project itself and each of its scenes.
 
   --engine NAME     auto, remotion or motion-canvas (default: auto, from the entry)
   --props JSON      Remotion input props (default: the composition's defaultProps)
-  --fonts-dir DIR   folder with the Inter TTFs (default: examples/public/fonts)
+  --fonts-dir DIR   folder with the Inter TTFs (default: the ones that come with hgb)
   --sans-font PATH  sans-serif TTF for Motion Canvas, static or variable
-                    (default: assets/fonts/InterVariable.ttf)
+                    (default: the Inter that comes with hgb)
 
 Examples:
   hgb list examples/src/index.ts
@@ -87,8 +87,8 @@ priv const VERIFY_HELP: str = r#"usage: hgb verify <entry> [--baseline-dir DIR] 
 Paints keyframes and prints their SSIM and color differences against reference PNGs. It only
 reports: a low SSIM does not change the exit code.
 
-Remotion compares the examples with <id>/frame-<NNNN>.png. Motion Canvas compares every
-ref_<scene>_f<NNNNN>.png, with frames counted from the start of the project.
+Remotion compares every <composition>/frame-<NNNN>.png of the project's compositions. Motion Canvas
+compares every ref_<scene>_f<NNNNN>.png, with frames counted from the start of the project.
 
   --baseline-dir DIR  reference PNGs
                       (default: examples/baseline/frames, or out/mc_frames for Motion Canvas)
@@ -96,9 +96,9 @@ ref_<scene>_f<NNNNN>.png, with frames counted from the start of the project.
                       (default: out/blood_frames, or the baseline folder for Motion Canvas)
   --engine NAME       auto, remotion or motion-canvas (default: auto, from the entry)
   --props JSON        Remotion input props (default: the composition's defaultProps)
-  --fonts-dir DIR     folder with the Inter TTFs (default: examples/public/fonts)
+  --fonts-dir DIR     folder with the Inter TTFs (default: the ones that come with hgb)
   --sans-font PATH    sans-serif TTF for Motion Canvas, static or variable
-                      (default: assets/fonts/InterVariable.ttf)
+                      (default: the Inter that comes with hgb)
 
 Examples:
   hgb verify examples/src/index.ts
@@ -141,7 +141,8 @@ priv struct Args {
     words: Vec<str> = [],
     out: str = "",
     props: str = "",
-    fonts_dir: str = "examples/public/fonts",
+    /// Empty fonts: the ones that come with hgb.
+    fonts_dir: str = "",
     sans_font: str = "",
     engine: Option<Engine> = .None,
     /// Empty: depends on the engine.
@@ -212,21 +213,29 @@ priv fn detect_engine(source: [u8]) -> Engine {
 }
 
 /// The bundle's code; a TypeScript entry point is bundled first.
-priv fn load_code(entry: str, choice: Option<Engine>) -> (Vec<u8>, Engine) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
+priv fn load_code(entry: str, choice: Option<Engine>, roots: AssetRoots) -> (Vec<u8>, Engine) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
     let source = std.sys.Fs.read(entry)?
     let engine = choice ?? detect_engine(source)
     if !entry.ends_with(".ts") && !entry.ends_with(".tsx") { return (move source, engine) }
+    let bundler = roots.find(match engine { .Remotion => .RemotionBundler, .MotionCanvas => .MotionCanvasBundler })?
     let dir = std.r#test.TempDir.with_prefix("hgb-")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let out = dir.join("bundle.js")?
     let cmd = std.sys.command(BUN)
-    let bundler = match engine { .Remotion => "js/bundle.mjs", .MotionCanvas => "js/mc/bundle.mjs" }
-    cmd.args = [bundler.clone(), entry.clone(), out.clone()]
+    cmd.args = [bundler, entry.clone(), out.clone()]
     try { let _ = std.sys.Process.run(cmd)? } catch {
         std.sys.Nonzero { output } => fail AppError { text: "bundling $entry failed:\n${output.stderr}" },
         _ => ?,
     }
     (std.sys.Fs.read(out)?, engine)
+}
+
+/// The fonts asked for on the command line, or else hgb's own.
+priv fn load_fonts(a: Args, engine: Engine, roots: AssetRoots) -> Fonts needs { std.sys.Fs, std.sys.Env } fails { AppError, std.sys.IoError } {
+    let dir = if a.fonts_dir.is_empty() { roots.find(.InterFonts)? } else { a.fonts_dir.clone() }
+    // Only Motion Canvas uses it.
+    let sans = if a.sans_font.is_empty() && engine == .MotionCanvas { roots.find(.SansFont)? } else { a.sans_font.clone() }
+    Fonts.load(dir, engine, sans)?
 }
 
 priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -288,20 +297,32 @@ priv struct Keyframe { id: str, label: str, frame: u32, want: str, got: str }
 
 priv fn or_default(s: str, default: str) -> str { if s.is_empty() { default.clone() } else { s.clone() } }
 
-/// The frames of the examples that `examples/baseline` has Remotion's own PNGs of.
-priv fn example_keyframes(a: Args) -> Vec<Keyframe> {
+/// The frame number between `prefix` and `.png` in a file name; none for other files.
+priv fn frame_in(name: str, prefix: str) -> Option<u32> {
+    if !name.starts_with(prefix) || !name.ends_with(".png") || name.len() < prefix.len() + 4 { return .None }
+    let n = (try std.num.parse_u64(name[prefix.len()..name.len() - 4])).ok() ?? return .None
+    if n > std.i32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+/// Every `<id>/frame-<NNNN>.png` of the project's compositions, in their order and that of the frames.
+priv fn composition_keyframes(a: Args, comps: [Composition]) -> Vec<Keyframe> needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
     let base = or_default(a.baseline_dir, "examples/baseline/frames")
     let out = or_default(a.out_dir, "out/blood_frames")
-    let hello: Vec<u32> = [0, 30, 75, 149]
-    let slides: Vec<u32> = [0, 45, 120, 210, 299]
     let keys: Vec<Keyframe> = []
-    for (id, frames) in [("HelloMotion", hello), ("SlidesCaptions", slides)] {
-        for frame in frames {
-            let digits = "0000$frame"
-            let name = "$id/frame-${digits[digits.len() - 4..digits.len()]}.png"
-            keys.push(Keyframe { id: id.clone(), label: id.clone(), frame, want: std.path.join(base, name), got: std.path.join(out, name) })
+    for c in comps {
+        let dir = std.path.join(base, c.id)
+        if !std.sys.Fs.exists(dir)? { continue }
+        let found: Vec<Keyframe> = []
+        for entry in std.sys.Fs.list(dir)? {
+            let name = "${c.id}/${entry.name}"
+            if frame_in(entry.name, "frame-") is .Some(frame) {
+                found.push(Keyframe { id: c.id.clone(), label: c.id.clone(), frame, want: std.path.join(base, name), got: std.path.join(out, name) })
+            }
         }
+        found.sort_by { x, y => x.frame.cmp(y.frame) }
+        for k in found { keys.push(k.clone()) }
     }
+    if keys.is_empty() { fail AppError { text: "no <composition>/frame-<NNNN>.png in $base for a composition of this project" } }
     keys
 }
 
@@ -327,8 +348,10 @@ priv fn project_keyframes(a: Args, project: str) -> Vec<Keyframe> needs { std.sy
 /// Compares keyframes with reference PNGs.
 priv fn run_verify(a: Args, js: JsEngine, fonts: Fonts) needs { Qjs, Mc, std.sys.Fs, std.sys.Stdio } fails { AppError, std.sys.IoError } {
     let comps = js.compositions(a.props, false)?
-    let keys = match js.engine { .Remotion => example_keyframes(a), .MotionCanvas => project_keyframes(a, comps[0].id)? }
+    let keys = match js.engine { .Remotion => composition_keyframes(a, comps)?, .MotionCanvas => project_keyframes(a, comps[0].id)? }
     let p = StillPainter.new(js.engine, fonts)?
+    let worst = 2.0f64
+    let worst_at = ""
     std.sys.Stdio.write_out("composition      frame  SSIM      MAE r/g/b            max\n")?
     for k in keys {
         let i = comps.find_index { c => c.id == k.id } ?? fail AppError { text: "no composition \"${k.id}\"" }
@@ -345,7 +368,9 @@ priv fn run_verify(a: Args, js: JsEngine, fonts: Fonts) needs { Qjs, Mc, std.sys
         let f = std.text.fmt_f64_fixed(d.ssim, 6)
         let mae = [std.text.fmt_f64_fixed(m, 3) for m in [d.mae_r, d.mae_g, d.mae_b]]
         std.sys.Stdio.write_out("${k.label}\t${k.frame}\t$f  ${std.text.join(mae, " / ")}  ${d.max_diff}\n")?
+        if d.ssim < worst { worst = d.ssim; worst_at = "${k.label} ${k.frame}" }
     }
+    std.sys.Stdio.write_out("${keys.len()} keyframes, lowest SSIM ${std.text.fmt_f64_fixed(worst, 6)} at $worst_at\n")?
 }
 
 /// Checks the command line. The text to print for help, the version and the guide, which need no
@@ -369,14 +394,15 @@ priv fn answer(a: Args) -> Option<str> fails { AppError } {
     .None
 }
 
-priv fn run(argv: [str]) needs { Qjs, Mc, VideoEnc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+priv fn run(argv: [str]) needs { Qjs, Mc, VideoEnc, Platform, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { AppError, std.sys.IoError } {
     let a = parse_args(argv)?
     if answer(a)? is .Some(text) {
         std.sys.Stdio.write_out(text)?
         return
     }
-    let (code, engine) = load_code(a.words[1], a.engine)?
-    let fonts = Fonts.load(a.fonts_dir, engine, a.sans_font)?
+    let roots = AssetRoots.here()?
+    let (code, engine) = load_code(a.words[1], a.engine, roots)?
+    let fonts = load_fonts(a, engine, roots)?
     let js = JsEngine.open(code, engine, fonts.faces)?
     defer JsEngine.close(move js)
     match a.words[0] {
@@ -388,7 +414,7 @@ priv fn run(argv: [str]) needs { Qjs, Mc, VideoEnc, std.tasks.Tasks, std.sys.Fs,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc, Platform } {
         try {
             run(std.os.args())?
             0

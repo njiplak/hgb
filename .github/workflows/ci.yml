@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.27
+
+jobs:
+  test:
+    runs-on: macos-15 # Apple Silicon
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - run: blood check
+      - run: blood lint
+      - run: blood test --release
+
+      - name: Check the scripts
+        run: |
+          sh -n install.sh
+          bash -n scripts/package-release.sh
+
+      - name: Build and pack
+        run: |
+          blood build hgb.main --release --opt 3 --lto thin -o out/hgb
+          scripts/package-release.sh --bin out/hgb --out-dir "$RUNNER_TEMP/dist"
+
+      - name: Install the archive
+        run: sh install.sh --archive "$RUNNER_TEMP"/dist/hgb-v*-darwin-arm64.tar.gz --prefix /tmp/ci-hgb-test --bin-dir /tmp/ci-hgb-bin
+
+      - name: Run the installed hgb in the repository
+        run: |
+          /tmp/ci-hgb-test/bin/hgb --version
+          /tmp/ci-hgb-test/bin/hgb guide
+          /tmp/ci-hgb-test/bin/hgb verify examples/src/index.ts
+
+      - name: Run the installed hgb outside the repository
+        working-directory: /tmp
+        run: |
+          /tmp/ci-hgb-bin/hgb render "$GITHUB_WORKSPACE/js/fixtures/mc/project.ts" mc-fixture -o /tmp/ci-hgb-mc.mp4
+          /tmp/ci-hgb-bin/hgb render "$GITHUB_WORKSPACE/js/fixtures/index.tsx" Steps -o /tmp/ci-hgb-remotion.mp4
+          test -s /tmp/ci-hgb-mc.mp4
+          test -s /tmp/ci-hgb-remotion.mp4

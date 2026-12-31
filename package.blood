@@ -7,12 +7,13 @@ Package {
         Dep { name: "raster" }
     ]
     ffi: Ffi {
-        symbols: ["qjs_*", "mc_*", "venc_*"]
+        symbols: ["qjs_*", "mc_*", "venc_*", "hgb_*"]
         common: Link {
             c_sources: [
                 "csrc/qjs_bridge.c"
                 "csrc/mc_bridge.c"
                 "csrc/video_enc.c"
+                "csrc/platform.c"
                 "vendor/quickjs/quickjs.c"
                 "vendor/quickjs/libregexp.c"
                 "vendor/quickjs/libunicode.c"

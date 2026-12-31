@@ -3,6 +3,9 @@ namespace hgb
 priv const FIXTURES: str = "js/fixtures/index.tsx"
 priv const FONTS: str = "examples/public/fonts"
 
+/// Tests run in the repository, whatever `HGB_HOME` is.
+priv fn repo() -> AssetRoots needs { std.sys.Fs } fails { std.sys.IoError } { AssetRoots.new("", ".", "")? }
+
 test "arguments" {
     let a = parse_args(["render", "a.js", "Id", "-o", "x.mp4", "--threads", "6", "--bitrate", "5000000"])?
     assert a.words.len() == 3 && a.words[2] == "Id" && a.out == "x.mp4"
@@ -52,36 +55,46 @@ test "draw commands keep every field" {
         && x == 1.0 && y_baseline == 2.0 && font_size == 3.0 && font_weight == 600 && color == 5 && text == "six"
 }
 
-/// Renders reference frames from TypeScript to pixels; the worst similarity to Chrome's.
-priv fn worst_ssim(id: str, frames: [u32]) -> f64 needs { Qjs, Mc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
-    let worst = 1.0f64
-    let (code, engine) = load_code("examples/src/index.ts", .None)?
-    let js = JsEngine.open(code, engine, [])?
-    defer JsEngine.close(move js)
-    let p = StillPainter.new(engine, Fonts.load(FONTS, engine, "")?)?
-    let comp = js.composition(id, "", true)?
-    for frame in frames {
-        let digits = "0000$frame"
-        let name = digits[digits.len() - 4..digits.len()]
-        let png = std.sys.Fs.read("examples/baseline/frames/$id/frame-$name.png")?
-        let want = try { raster.decode_png(png)? } catch { _ => fail AppError { text: "cannot decode frame $name of $id" } }
-        let got = StillPainter.paint(mut p, js, comp, "", frame)?
-        worst = std.f64.min(worst, raster.compute_ssim(got, want).ssim)
+test "every reference frame of the examples looks like Chrome's" {
+    provide { std.sys.Host, Qjs, Mc } {
+        let (code, engine) = load_code("examples/src/index.ts", .None, repo()?)?
+        let js = JsEngine.open(code, engine, [])?
+        defer JsEngine.close(move js)
+        let p = StillPainter.new(engine, Fonts.load(FONTS, engine, "")?)?
+        let comps = js.compositions("", true)?
+        let keys = composition_keyframes(Args {}, comps)?
+        for (id, count) in [("HelloMotion", 4u64), ("SlidesCaptions", 5u64), ("HgbLaunch", 8u64)] {
+            assert [k.frame for k in keys if k.id == id].len() == count
+        }
+        assert keys.len() == 17
+        for k in keys {
+            let png = std.sys.Fs.read(k.want)?
+            let want = try { raster.decode_png(png)? } catch { _ => fail AppError { text: "cannot decode ${k.want}" } }
+            let i = comps.find_index { c => c.id == k.id } ?? fail AppError { text: "no composition ${k.id}" }
+            let got = StillPainter.paint(mut p, js, comps[i], "", k.frame)?
+            assert raster.compute_ssim(got, want).ssim > 0.99
+        }
     }
-    worst
 }
 
-test "HelloMotion keyframes look like Chrome's" {
-    provide { std.sys.Host, Qjs, Mc } { assert worst_ssim("HelloMotion", [0, 30, 75, 149])? > 0.99 }
-}
-
-test "SlidesCaptions keyframes look like Chrome's" {
-    provide { std.sys.Host, Qjs, Mc } { assert worst_ssim("SlidesCaptions", [0, 45, 120, 210, 299])? > 0.99 }
+test "verify finds the reference frames by itself" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        touch(base, ["B/frame-0010.png", "B/frame-0002.png", "B/frame-x.png", "B/notes.txt", "A/frame-12345.png", "Other/frame-0001.png"])?
+        let comps = [Composition { id: id.clone(), width: 2, height: 2, fps: 30, durationInFrames: 1 } for id in ["B", "None", "A"]]
+        let keys = composition_keyframes(Args { baseline_dir: base.clone(), out_dir: "o" }, comps)?
+        assert [k.frame for k in keys] == [2u32, 10u32, 12345u32]
+        assert keys[0].id == "B" && keys[2].id == "A" && keys[0].got == "o/B/frame-0002.png"
+        let message = try { composition_keyframes(Args { baseline_dir: base }, [])?; "" } catch { AppError { text } => text, _ => ? }
+        assert message.contains("no <composition>/frame-")
+    }
 }
 
 test "video: held frames are painted once, and errors stop every thread" {
     provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc } {
-        let (code, engine) = load_code(FIXTURES, .None)?
+        let (code, engine) = load_code(FIXTURES, .None, repo()?)?
         let js = JsEngine.open(code, engine, [])?
         defer JsEngine.close(move js)
         let fonts = Fonts.load(FONTS, engine, "")?
@@ -109,7 +122,7 @@ priv fn red_at(c: raster.Canvas, x: u32, y: u32) -> u32 { c.pixel(x, y) & 255 }
 
 test "Motion Canvas: list, stills and mirrored dashes" {
     provide { std.sys.Host, Qjs, Mc } {
-        let (code, engine) = load_code(PROJECT, .None)?
+        let (code, engine) = load_code(PROJECT, .None, repo()?)?
         assert engine == .MotionCanvas
         let fonts = Fonts.load(FONTS, engine, "")?
         let js = JsEngine.open(code, engine, fonts.faces)?
@@ -153,7 +166,7 @@ priv fn tone() -> Vec<u8> {
 
 test "Motion Canvas video: holds, sound, unknown length" {
     provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc } {
-        let (code, engine) = load_code(PROJECT, .None)?
+        let (code, engine) = load_code(PROJECT, .None, repo()?)?
         let fonts = Fonts.load(FONTS, engine, "")?
         let dir = std.r#test.TempDir.with_prefix("hgb-test-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -170,6 +183,102 @@ test "Motion Canvas video: holds, sound, unknown length" {
             if first is .Some(s) { assert stats == s } else { first = .Some(stats) }
             let mp4 = std.text.from_utf8_lossy(std.sys.Fs.read(out)?)
             assert mp4.contains("avc1") && mp4.contains("mp4a") == sound
+        }
+    }
+}
+
+/// Puts empty files into `root`.
+priv fn touch(root: str, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in names {
+        let path = std.path.join(root, name)
+        make_parent(path)?
+        std.sys.Fs.write(path, [])?
+    }
+}
+
+test "assets: HGB_HOME, then the repository, then the installation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let (home, cwd, prefix) = (std.path.join(dir, "home"), std.path.join(dir, "cwd"), std.path.join(dir, "prefix"))
+        let exe = std.path.join(prefix, "bin/hgb")
+        let share = std.path.join(prefix, "share/hgb")
+        let font = "assets/fonts/InterVariable.ttf"
+        touch(share, ["js/bundle.mjs", "js/mc/bundle.mjs", "fonts/Inter_400Regular.ttf", font.clone()])?
+        touch(cwd, ["js/bundle.mjs", "examples/public/fonts/Inter_400Regular.ttf", font.clone()])?
+        touch(home, ["js/bundle.mjs", "fonts/Inter_400Regular.ttf"])?
+
+        // Somebody else's js/bundle.mjs in the current folder is not hgb's.
+        let installed = AssetRoots.new("", cwd, exe)?
+        assert installed.find(.RemotionBundler)? == std.path.join(share, "js/bundle.mjs")
+        assert installed.find(.MotionCanvasBundler)? == std.path.join(share, "js/mc/bundle.mjs")
+        assert installed.find(.InterFonts)? == std.path.join(share, "fonts")
+        assert installed.find(.SansFont)? == std.path.join(share, font)
+
+        touch(cwd, ["js/remotion-shim.ts"])?
+        let checkout = AssetRoots.new("", cwd, exe)?
+        assert checkout.find(.RemotionBundler)? == std.path.join(cwd, "js/bundle.mjs")
+        assert checkout.find(.InterFonts)? == std.path.join(cwd, "examples/public/fonts")
+
+        // What HGB_HOME lacks comes from the next root.
+        let all = AssetRoots.new(home, cwd, exe)?
+        assert all.find(.RemotionBundler)? == std.path.join(home, "js/bundle.mjs")
+        assert all.find(.InterFonts)? == std.path.join(home, "fonts")
+        assert all.find(.SansFont)? == std.path.join(cwd, font)
+        assert all.find(.MotionCanvasBundler)? == std.path.join(share, "js/mc/bundle.mjs")
+
+        let message = try { AssetRoots.new(home, "", "")?.find(.SansFont)? } catch { AppError { text } => text, _ => ? }
+        assert message.contains(font) && message.contains(home) && message.contains("HGB_HOME")
+    }
+}
+
+/// Copies the runtime files as scripts/package-release.sh lays them out.
+priv fn install_into(share: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(std.path.join(share, "assets"))?
+    for (source, target) in [("js", "js"), (FONTS, "fonts"), ("assets/fonts", "assets/fonts")] {
+        let cmd = std.sys.command("cp")
+        cmd.args = ["-R", source.clone(), std.path.join(share, target)]
+        let _ = std.sys.Process.run(cmd)?
+    }
+}
+
+/// Bundles, opens and paints a frame of `entry` with nothing but the files under `roots`.
+priv fn paints(entry: str, id: str, roots: AssetRoots) -> bool needs { Qjs, Mc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
+    let (code, engine) = load_code(entry, .None, roots)?
+    let fonts = load_fonts(Args {}, engine, roots)?
+    let js = JsEngine.open(code, engine, fonts.faces)?
+    defer JsEngine.close(move js)
+    let p = StillPainter.new(engine, fonts)?
+    StillPainter.paint(mut p, js, js.composition(id, "", true)?, "", 5)?.width > 0
+}
+
+test "an installation works without the repository" {
+    provide { std.sys.Host, Qjs, Mc } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let share = tmp.join("share/hgb")?
+        install_into(share)?
+        let roots = AssetRoots.new("", "", tmp.join("bin/hgb")?)?
+        assert roots.find(.RemotionBundler)? == std.sys.Fs.resolve(std.path.join(share, "js/bundle.mjs"))?
+        assert paints(FIXTURES, "Steps", roots)? && paints(PROJECT, "second", roots)?
+    }
+}
+
+test "HGB_HOME is read from the environment, and the binary knows its path" {
+    provide { std.sys.Host, Platform } {
+        let exe = exe_path()
+        assert exe.starts_with("/") && std.sys.Fs.resolve(exe)? == exe
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        touch(home, ["js/bundle.mjs"])?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("HGB_HOME", home)?) } {
+            assert AssetRoots.here()?.find(.RemotionBundler)? == std.path.join(home, "js/bundle.mjs")
+        }
+        provide { std.sys.Env.Empty } {
+            // The test runs in the repository.
+            assert AssetRoots.here()?.find(.RemotionBundler)? == std.sys.Fs.resolve("js/bundle.mjs")?
         }
     }
 }

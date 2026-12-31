@@ -33,9 +33,15 @@ Tests bundle TypeScript with `bun`, so it has to be on `PATH`. Build the binary 
 | `js/`, `js/mc/` | Remotion shim, Motion Canvas runtime, and their bundlers |
 | `examples/`, `js/fixtures/` | Example compositions with reference frames, test projects |
 | `docs/` | Binary formats and C interfaces |
+| `bench.mjs` | Interleaved benchmark against Remotion; writes `out/benchmark_comparison.json` |
+| `install.sh`, `scripts/package-release.sh` | Installer, and the release archive it unpacks |
+| `.github/workflows/` | `ci.yml` (checks, tests, packaging) and `release.yml` (runs on `v*` tags) |
 
 ## Rules
 
 - When a flag, default, supported feature or error message changes, update `src/guide.blood`, the `--help` text in `main.blood` and `README.md` with it.
 - `VERSION` in `main.blood` has to match `package.blood`; a test checks it.
+- hgb runs from any folder. Files it needs at run time go through `AssetRoots` (`src/native.blood`) and into `scripts/package-release.sh`.
+- `hgb verify` and its test pick up every `examples/baseline/frames/<composition>/frame-<NNNN>.png`; the test expects 17.
+- Benchmark numbers in `README.md` come only from `bun bench.mjs` on compositions in `examples/`: medians with their range, file sizes and settings included.
 - Don't commit `out/`, `node_modules/`, `.blood/`, videos or `.env` files, and keep machine-specific paths out of the repository.

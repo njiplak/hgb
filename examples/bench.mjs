@@ -1,5 +1,5 @@
 // Remotion baseline: timed MP4 renders plus reference PNG keyframes.
-// Usage: npm run bench            (BENCH_RUNS=n overrides the runs per composition)
+// Usage: npm run bench            (BENCH_RUNS=n overrides the runs of every composition)
 import { execFile, spawn } from "node:child_process";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -17,16 +17,20 @@ const OUT = path.join(ROOT, "out");
 const BUNDLE = path.join(OUT, "bundle");
 const BASELINE = path.join(ROOT, "baseline");
 const CLI = path.join(ROOT, "node_modules/@remotion/cli/remotion-cli.js");
-const RUNS = Number(process.env.BENCH_RUNS ?? 5);
 const SAMPLE_MS = 200;
 // Pinned and recorded so a run can be reproduced (same formula as Remotion's default).
 const CONCURRENCY = Math.max(1, Math.min(8, Math.floor(os.availableParallelism() / 2)));
 const TARGETS = {
-  HelloMotion: [0, 30, 75, 149],
-  SlidesCaptions: [0, 45, 120, 210, 299],
+  HelloMotion: { runs: 5, keyframes: [0, 30, 75, 149] },
+  SlidesCaptions: { runs: 5, keyframes: [0, 45, 120, 210, 299] },
+  HgbLaunch: { runs: 3, keyframes: [0, 150, 450, 750, 1050, 1350, 1600, 1799] },
 };
 
-if (!Number.isInteger(RUNS) || RUNS < 1) throw new Error("BENCH_RUNS must be a positive integer");
+if (process.env.BENCH_RUNS !== undefined) {
+  const runs = Number(process.env.BENCH_RUNS);
+  if (!Number.isInteger(runs) || runs < 1) throw new Error("BENCH_RUNS must be a positive integer");
+  for (const target of Object.values(TARGETS)) target.runs = runs;
+}
 
 const round = (n, digits = 2) => Number(n.toFixed(digits));
 const toMb = (bytes) => round(bytes / 1024 / 1024, 1);
@@ -96,14 +100,14 @@ const bundle = await measure(["bundle", "src/index.ts", "--out-dir", BUNDLE, "--
 
 const loadAverageAtStart = os.loadavg().map((n) => round(n));
 const compositions = {};
-for (const id of Object.keys(TARGETS)) {
+for (const [id, { runs: runCount }] of Object.entries(TARGETS)) {
   const output = path.join(OUT, `${id}.mp4`);
   const { durationInFrames, width, height, fps } = await selectComposition({
     serveUrl: BUNDLE,
     id,
   });
   const runs = [];
-  for (let i = 0; i < RUNS; i++) {
+  for (let i = 0; i < runCount; i++) {
     await rm(output, { force: true });
     const result = await measure(["render", BUNDLE, id, output, `--concurrency=${CONCURRENCY}`]);
     runs.push({
@@ -111,10 +115,10 @@ for (const id of Object.keys(TARGETS)) {
       effectiveFps: round(durationInFrames / (result.wallMs / 1000)),
       mp4Bytes: (await stat(output)).size,
     });
-    console.log(`${id} ${i + 1}/${RUNS}`, runs.at(-1));
+    console.log(`${id} ${i + 1}/${runCount}`, runs.at(-1));
   }
   // Headline metrics all come from the same run: the one with the median wall time.
-  const median = [...runs].sort((a, b) => a.wallMs - b.wallMs)[Math.floor((RUNS - 1) / 2)];
+  const median = [...runs].sort((a, b) => a.wallMs - b.wallMs)[Math.floor((runCount - 1) / 2)];
   compositions[id] = {
     width,
     height,
@@ -130,13 +134,13 @@ for (const id of Object.keys(TARGETS)) {
 console.log("Capturing keyframes…");
 const browser = await openBrowser("chrome");
 try {
-  for (const [id, frames] of Object.entries(TARGETS)) {
+  for (const [id, { keyframes }] of Object.entries(TARGETS)) {
     const dir = path.join(BASELINE, "frames", id);
     await rm(dir, { recursive: true, force: true });
     await mkdir(dir, { recursive: true });
     const composition = await selectComposition({ serveUrl: BUNDLE, id, puppeteerInstance: browser });
     compositions[id].keyframes = [];
-    for (const frame of frames) {
+    for (const frame of keyframes) {
       const output = path.join(dir, `frame-${String(frame).padStart(4, "0")}.png`);
       await renderStill({
         serveUrl: BUNDLE,
@@ -170,7 +174,7 @@ const results = {
     remotion: version,
   },
   method: {
-    runsPerComposition: RUNS,
+    runsPerComposition: Object.fromEntries(Object.entries(TARGETS).map(([id, t]) => [id, t.runs])),
     concurrency: CONCURRENCY,
     loadAverageAtStart,
     headline: "metrics of the run with the median wall time",

@@ -33,6 +33,11 @@ extern service VideoEnc {
     fn last_error(handle: u64, mut out: [u8]) -> i64 = "venc_last_error"
 }
 
+/// The running program (csrc/platform.h).
+extern service Platform {
+    fn exe_path(mut out: [u8]) -> i64 = "hgb_exe_path"
+}
+
 /// Anything that stops a command, as a message for the user.
 pub struct AppError { pub text: str }
 
@@ -196,4 +201,60 @@ pub fn Mp4Writer.finish(move w: Mp4Writer) needs { VideoEnc } fails { AppError }
 pub fn Mp4Writer.abandon(move w: Mp4Writer) needs { VideoEnc } {
     let Mp4Writer { handle } = move w
     let _ = VideoEnc.close(handle)
+}
+
+/// A file or folder that hgb needs at run time and that is not part of the binary.
+@derive(Copy, Eq, Show)
+pub enum Asset { RemotionBundler, MotionCanvasBundler, InterFonts, SansFont }
+
+/// What to call the asset in an error, and its places below a root: installed, then in the repository.
+priv fn Asset.places(a: Asset) -> (str, Vec<str>) {
+    match a {
+        .RemotionBundler => ("the Remotion bundler", ["js/bundle.mjs"]),
+        .MotionCanvasBundler => ("the Motion Canvas bundler", ["js/mc/bundle.mjs"]),
+        .InterFonts => ("the Inter fonts", ["fonts/Inter_400Regular.ttf", "examples/public/fonts/Inter_400Regular.ttf"]),
+        .SansFont => ("the sans-serif font", ["assets/fonts/InterVariable.ttf"]),
+    }
+}
+
+/// The folders to look for assets in, best first.
+pub struct AssetRoots { priv dirs: Vec<str> }
+
+/// `home` is `HGB_HOME`, `cwd` the current folder and `exe` the path of the binary; empty ones are
+/// skipped. `cwd` only counts when it is hgb's repository: any project may have a `js/bundle.mjs`.
+pub fn AssetRoots.new(home: str, cwd: str, exe: str) -> AssetRoots needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = []
+    if !home.is_empty() { dirs.push(home.clone()) }
+    if !cwd.is_empty() && std.sys.Fs.exists(std.path.join(cwd, "js/remotion-shim.ts"))? { dirs.push(cwd.clone()) }
+    let bin = std.path.parent(exe) ?? ""
+    if !bin.is_empty() { dirs.push(std.path.join(std.path.parent(bin) ?? "/", "share/hgb")) }
+    AssetRoots { dirs }
+}
+
+/// The roots of this process.
+pub fn AssetRoots.here() -> AssetRoots needs { Platform, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    AssetRoots.new(std.sys.Env.var("HGB_HOME") ?? "", ".", exe_path())?
+}
+
+/// The real path of the running binary; empty when macOS cannot tell.
+priv fn exe_path() -> str needs { Platform } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = Platform.exe_path(mut buf)
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+/// The absolute path of `asset` in the first root that has it.
+pub fn AssetRoots.find(r: AssetRoots, asset: Asset) -> str needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let (what, places) = asset.places()
+    for dir in r.dirs {
+        for place in places {
+            let path = std.path.join(dir, place)
+            if !std.sys.Fs.exists(path)? { continue }
+            let real = std.sys.Fs.resolve(path)?
+            return if asset == .InterFonts { std.path.parent(real) ?? "/" } else { real }
+        }
+    }
+    let looked = if r.dirs.is_empty() { "nowhere to look" } else { "looked in ${std.text.join(r.dirs, ", ")}" }
+    fail AppError { text: "cannot find $what (${places[0]}); $looked. Reinstall hgb, or set HGB_HOME to its share/hgb folder or repository" }
 }

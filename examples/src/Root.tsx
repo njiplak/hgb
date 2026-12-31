@@ -4,6 +4,7 @@ import {
   SlidesCaptions,
   slidesMetadata,
 } from "./02-slides-captions/SlidesCaptions";
+import { HgbLaunch } from "./03-hgb-launch/HgbLaunch";
 import { loadFonts } from "./fonts";
 
 void loadFonts();
@@ -30,6 +31,12 @@ export const Root: React.FC = () => (
       component={SlidesCaptions}
       defaultProps={{ durationInSeconds: 180 }}
       calculateMetadata={slidesMetadata}
+      {...VIDEO}
+    />
+    <Composition
+      id="HgbLaunch"
+      component={HgbLaunch}
+      durationInFrames={1800}
       {...VIDEO}
     />
   </>

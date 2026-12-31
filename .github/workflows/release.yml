@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release, such as v0.1.0; created here when it does not exist (default: the version in package.blood)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: 0.0.27
+
+jobs:
+  release:
+    runs-on: macos-15 # Apple Silicon
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Match the tag with package.blood
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          if [ -n "$TAG" ] && git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git checkout --quiet "refs/tags/$TAG"
+          fi
+          version=$(sed -n 's/^ *version: "\([^"]*\)".*/\1/p' package.blood)
+          TAG=${TAG:-v$version}
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error file=package.blood::the tag is $TAG, but package.blood has version $version (expected tag v$version)"
+            exit 1
+          fi
+          # Without an input, the tag may exist already: release what it points to.
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then git checkout --quiet "refs/tags/$TAG"; fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - run: blood check
+      - run: blood lint
+      - run: blood test --release
+
+      - name: Build and pack
+        run: |
+          blood build hgb.main --release --opt 3 --lto thin -o out/hgb
+          scripts/package-release.sh --version "$TAG" --bin out/hgb --out-dir "$RUNNER_TEMP/dist"
+
+      - name: Install the archive and run it outside the repository
+        run: |
+          sh install.sh --archive "$RUNNER_TEMP/dist/hgb-$TAG-darwin-arm64.tar.gz" --prefix /tmp/release-smoke --bin-dir /tmp/release-smoke-bin
+          cd /tmp
+          test "$(/tmp/release-smoke-bin/hgb --version)" = "hgb ${TAG#v}"
+          /tmp/release-smoke-bin/hgb guide list
+          /tmp/release-smoke-bin/hgb render "$GITHUB_WORKSPACE/js/fixtures/mc/project.ts" mc-fixture -o /tmp/release-smoke-mc.mp4
+          /tmp/release-smoke-bin/hgb render "$GITHUB_WORKSPACE/js/fixtures/index.tsx" Steps -o /tmp/release-smoke-remotion.mp4
+          test -s /tmp/release-smoke-mc.mp4
+          test -s /tmp/release-smoke-remotion.mp4
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/dist/hgb-$TAG-darwin-arm64.tar.gz"
+          sums="$RUNNER_TEMP/dist/SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$archive" "$sums" --clobber
+            exit 0
+          fi
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          For macOS 15 or later on Apple Silicon. Bundling \`.ts\` and \`.tsx\` projects needs [Bun](https://bun.sh).
+
+          \`\`\`sh
+          curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh -s -- --version $TAG
+          \`\`\`
+          EOF
+          prerelease=
+          case $TAG in *-*) prerelease=--prerelease ;; esac
+          gh release create "$TAG" "$archive" "$sums" --title "hgb $TAG" --target "$(git rev-parse HEAD)" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes $prerelease

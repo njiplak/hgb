@@ -130,7 +130,7 @@ int32_t mc_register_font(
 int32_t mc_load_bundle(uint64_t handle, const uint8_t *code_ptr, size_t code_len);
 
 // Write JSON metadata for compositions:
-// [{"id":"my-video","width":1920,"height":1080,"fps":30,"durationInFrames":59939,"audio":"/abs/path/voice.mp3"},
+// [{"id":"my-video","width":1920,"height":1080,"fps":30,"durationInFrames":1800,"audio":"/abs/path/voice.mp3"},
 //  {"id":"intro","width":1920,"height":1080,"fps":30,"durationInFrames":5420,"audio":""}, ...]
 // Returns bytes written (>= 0), -1 on error, or -needed_bytes (<= -2).
 int64_t mc_list_compositions(uint64_t handle, uint8_t *out_ptr, size_t out_len);

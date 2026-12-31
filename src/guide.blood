@@ -55,13 +55,18 @@ priv const GUIDE_OVERVIEW: str = r#"hgb guide
 
 hgb renders Remotion and Motion Canvas projects to MP4 without a browser, Node or FFmpeg.
 Scenes run in an embedded QuickJS, a SIMD rasterizer paints them, macOS encodes them.
-Needs macOS on Apple Silicon, and `bun` on PATH for .ts/.tsx entries.
+Needs macOS 15 or later on Apple Silicon, and `bun` on PATH for .ts/.tsx entries.
 
-Quickstart (from the repository root: the bundler and fonts are found relative to it):
+An installed hgb runs from any folder: its bundler and fonts are in share/hgb next to bin/hgb.
+install.sh puts both below ~/.hgb and links ~/.local/bin/hgb; `sh install.sh --from-source`
+builds them from a clone. HGB_HOME names another folder to look in first, see `hgb guide cli`.
+
+Quickstart (the paths are those of the hgb repository; use your own entry point elsewhere):
   Remotion
     hgb list   examples/src/index.ts
     hgb still  examples/src/index.ts HelloMotion 75 -o out/hello.png
     hgb render examples/src/index.ts HelloMotion -o out/hello.mp4
+    hgb render examples/src/index.ts HgbLaunch -o out/launch.mp4     one minute, 1800 frames
   Motion Canvas (the project is a composition, and so is each scene)
     hgb list   js/fixtures/mc/project.ts
     hgb render js/fixtures/mc/project.ts mc-fixture -o out/mc.mp4 --vfr-holds
@@ -128,7 +133,7 @@ Centered text: put it in a flex box with justifyContent center.
 
 ## Fonts
 Text is always Inter; fontFamily is accepted and ignored. Weights below 500 use Regular, 500 to 699
-SemiBold, 700 and up ExtraBold. The files come from examples/public/fonts, or from --fonts-dir.
+SemiBold, 700 and up ExtraBold. The files come with hgb; --fonts-dir replaces them.
 
 ## Static holds
 Consecutive frames whose scenes are byte-for-byte the same are painted once. The summary shows it:
@@ -138,10 +143,14 @@ Consecutive frames whose scenes are byte-for-byte the same are painted once. The
 <Audio> is not supported. Add a mono or stereo track with --audio track.mp3.
 
 ## verify
-`hgb verify examples/src/index.ts` paints 9 keyframes of HelloMotion and SlidesCaptions, saves them
-in out/blood_frames, and prints SSIM and color differences against Remotion's own PNGs in
-examples/baseline/frames. It works for these two compositions only. It only reports: a low SSIM does
-not change the exit code.
+`hgb verify examples/src/index.ts` paints 17 keyframes of HelloMotion (4), SlidesCaptions (5) and
+HgbLaunch (8), saves them in out/blood_frames, and prints SSIM and color differences against
+Remotion's own PNGs in examples/baseline/frames, with the lowest SSIM at the end.
+For your project, save PNGs as DIR/<composition>/frame-<NNNN>.png and pass --baseline-dir DIR:
+  npx remotion still MyVideo refs/MyVideo/frame-0075.png --frame=75
+  hgb verify src/index.ts --baseline-dir refs
+Every composition with such files is compared. verify only reports: a low SSIM does not change the
+exit code.
 
 See also: hgb guide cli | hgb guide troubleshooting | hgb guide motion-canvas
 "#
@@ -227,8 +236,8 @@ priv const GUIDE_CLI: str = r#"# Commands and flags
 ## render, still, list, verify
   --engine NAME       auto, remotion or motion-canvas (default auto: looks for @motion-canvas/)
   --props JSON        Remotion input props, an object (default: the composition's defaultProps)
-  --fonts-dir DIR     folder with the three Inter files (default examples/public/fonts)
-  --sans-font PATH    Motion Canvas sans-serif TTF (default assets/fonts/InterVariable.ttf)
+  --fonts-dir DIR     folder with the three Inter files (default: the ones that come with hgb)
+  --sans-font PATH    Motion Canvas sans-serif TTF (default: the Inter that comes with hgb)
 
 ## render, still
   -o PATH             output file, required; its folder is created
@@ -249,17 +258,24 @@ priv const GUIDE_CLI: str = r#"# Commands and flags
 
 ## Bitrate cap
 More than 100 Mbps is refused: extreme values can panic macOS inside the hardware encoder.
-Size in MB is about bitrate / 8000000 * seconds: 60 MB per minute by default.
+The bitrate is a target that flat pictures stay below. At most, a file has about
+bitrate / 8000000 MB per second: 60 MB per minute by default.
+
+## Bundler and fonts
+hgb looks for its own files in these folders, in this order, and takes each from the first with it:
+  1. $HGB_HOME, when it is set
+  2. the current folder, when it is a checkout of the hgb repository
+  3. ../share/hgb next to the hgb program, with symbolic links resolved: what install.sh sets up
 
 ## Font resolution
-  Remotion     Inter_400Regular.ttf, Inter_600SemiBold.ttf, Inter_800ExtraBold.ttf in --fonts-dir;
-               Motion Canvas needs the folder too
-  Sans         --sans-font, else assets/fonts/InterVariable.ttf
+  Remotion     Inter_400Regular.ttf, Inter_600SemiBold.ttf, Inter_800ExtraBold.ttf in --fonts-dir,
+               else hgb's own; Motion Canvas needs the folder too
+  Sans         --sans-font, else hgb's own assets/fonts/InterVariable.ttf
   Mono         JetBrainsMonoNLNerdFont, JetBrainsMonoNL, JetBrainsMonoNerdFont, JetBrainsMono: the
                first with Regular, Medium, SemiBold and Bold TTFs in ~/Library/Fonts, then in
                /Library/Fonts; else Courier New
   Serif        STIX Two Text, else Georgia
-Default paths are relative to the current folder.
+Paths on the command line, and the defaults of verify, are relative to the current folder.
 
 ## Exit codes
   0   done; verify exits 0 whatever the SSIM is
@@ -305,12 +321,15 @@ around, so memory does not grow with the length of the video.
   pkg/raster/         DLR1 decoder, rasterizer, fonts, PNG, SSIM
   csrc/               C bridges: qjs_bridge (Remotion), mc_bridge (Motion Canvas), video_enc
   js/                 Remotion shim and bundler; js/mc/ is the Motion Canvas runtime
+  examples/           Remotion compositions with reference frames
+  scripts/            package-release.sh packs the archive that install.sh unpacks
   vendor/quickjs/     QuickJS-NG
   docs/               CONTRACT.md (SIR1, C bridges), MOTION_CANVAS_CONTRACT.md (DLR1)
 
 ## Working on hgb
   blood check && blood lint && blood test --release
   blood build hgb.main --release --opt 3 --lto thin -o out/hgb
+  bun bench.mjs                       compare with Remotion; needs npm install in examples/
 
 See also: hgb guide remotion | hgb guide motion-canvas
 "#
@@ -320,10 +339,9 @@ priv const GUIDE_TROUBLESHOOTING: str = r#"# Troubleshooting
 Errors go to stderr as `hgb: <reason>` with exit code 1.
 
 ## Starting up
-  Module not found "js/bundle.mjs"
-  examples/public/fonts/... or assets/fonts/...: No such file or directory
-      Run hgb from the repository root: the bundler and the default fonts are relative to it.
-      Elsewhere, pass a ready .js bundle with absolute --fonts-dir and --sans-font.
+  cannot find the Remotion bundler (js/bundle.mjs); looked in ...
+      The files next to the program are missing. Install hgb again with install.sh, keep bin/ and
+      share/ together when you move it, or set HGB_HOME to a checkout or to the share/hgb folder.
   bun: No such file or directory
       Install Bun (https://bun.sh) and check `bun --version`. Only .ts and .tsx entries need it.
   no composition "X"; the bundle has: ...
@@ -355,8 +373,8 @@ Errors go to stderr as `hgb: <reason>` with exit code 1.
 
 ## Output
   The MP4 is too large
-      Size follows --bitrate: 8 Mbps is about 60 MB per minute. Slides often look fine with
-      --bitrate 2000000, and --vfr-holds shrinks still stretches.
+      Size follows --bitrate, 8 Mbps by default; flat pictures stay below it. Slides often look
+      fine with --bitrate 2000000, and --vfr-holds shrinks still stretches.
   --bitrate must be in 1..=100000000
       The cap protects the hardware encoder. The value is in bits per second.
   An editor or player dislikes the file

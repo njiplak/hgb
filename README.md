@@ -39,40 +39,146 @@ The name is short for hemoglobin, the pigment that gives blood its color.
 
 ## Benchmarks
 
-Apple M5 (10 cores, 16 GB), 1920x1080 at 30 fps, wall time of the whole command.
+Three Remotion compositions from [examples/](examples/), 1920x1080 at 30 fps, rendered by Remotion 4.0.552
+and by `hgb` in turns, in one session. Every number is a median with its (min–max), and
+`bun bench.mjs` repeats all of them. Raw data: [examples/baseline/comparison.json](examples/baseline/comparison.json).
 
-| Video | Frames | hgb | Speed | Peak memory | Remotion 4.0.552 |
-|---|---:|---:|---:|---:|---:|
-| `HelloMotion` | 150 | **0.64 s** | 233 fps | 109 MB | 2.38 s, 2.2 GB |
-| `SlidesCaptions` | 300 | **1.22 s** | 245 fps | 112 MB | 3.60 s, 2.3 GB |
-| `SlidesCaptionsLong` | 5,400 | **19.9 s** | 272 fps | 113 MB | not measured |
-| 33-minute, 11-scene Motion Canvas video, with AAC audio | 59,939 | **52.4 s** | 1,145 fps | 351 MB | n/a |
+### Render time
 
-How to read this:
+Wall time of the whole command, from a prebuilt bundle, in seconds:
 
-- The first two rows are medians of 5 runs, the last two are single runs. Both renderers start from a
-  prebuilt bundle.
-- The 33-minute video was rendered with `--vfr-holds`. Of its 59,939 frames, 13,221 were distinct; the
-  rest repeat the frame before and aren't painted again. Videos that move all the time are slower.
-- Memory is that of the `hgb` process; macOS encodes in a system service that isn't included. Remotion's
-  is summed over Node, Chrome and FFmpeg, so shared pages count more than once.
-- Files are larger than Remotion's: 1.7x and 2.1x for the first two rows. See `--bitrate` below.
+| Video | Remotion, default | Remotion, `--concurrency=10` | `hgb`, constant 30 fps | `hgb --vfr-holds` |
+|---|---:|---:|---:|---:|
+| `HelloMotion`, 150 frames | 2.38 (2.35–2.57) | 2.64 (2.06–2.79) | 0.67 (0.65–0.68) | 0.65 (0.64–0.67) |
+| `SlidesCaptions`, 300 frames | 3.59 (3.57–3.70) | 2.48 (2.41–2.54) | 1.22 (1.21–1.22) | 0.59 (0.58–0.61) |
+| `HgbLaunch`, 1,800 frames | 18.52 (18.50–18.72) | 12.41 (11.81–14.84) | 6.75 (6.75–6.76) | 5.66 (5.66–5.67) ¹ |
 
-Similarity to the original renderer, as SSIM (1.0 is identical):
+- **Constant 30 fps is the fair comparison**, since Remotion writes that too. There `hgb` is 2.7 to 3.6 times
+  as fast as Remotion's default, and 1.8 times as fast on `HgbLaunch` when Remotion may use all ten cores.
+- `--vfr-holds` stores a still stretch as a few long frames instead of encoding every frame. It changes the
+  timing of the samples in the file, which some editors dislike. It gains nothing on `HelloMotion`, which
+  never stands still; 171 of 300 frames of `SlidesCaptions` and 304 of 1,800 of `HgbLaunch` are held.
+- ¹ At the size-matched bitrate described below. Bitrate made no difference to the speed of `hgb`.
 
-| Reference | Keyframes | SSIM |
-|---|---:|---:|
-| Remotion examples in this repository | 9 | 0.9944 to 1.0000 |
-| The 33-minute Motion Canvas video | 24 | 0.985 to 0.994 |
+### Bundling, and the two together
 
-`hgb verify examples/src/index.ts` reproduces the first row; `bun bench.mjs` reproduces the example timings
-(it needs the setup in [examples/README.md](examples/README.md)).
+Remotion's bundler serves a whole browser app; `hgb` bundles only your code and small replacements for
+React and Remotion.
+
+| Step, in seconds | Remotion, no cache | Remotion, webpack cache | `hgb` |
+|---|---:|---:|---:|
+| Bundle | 3.26 (3.22–3.36) | 1.05 (1.04–1.12) | 0.03 (0.02–0.04) |
+| Bundle + render `HelloMotion` | 5.64 | 3.43 | 0.70 |
+| Bundle + render `SlidesCaptions` | 6.85 | 4.64 | 1.24 |
+| Bundle + render `HgbLaunch` | 21.78 | 19.57 | 6.78 |
+
+The last three rows add the medians, with Remotion's default concurrency and `hgb` at 30 fps. As a check,
+`HelloMotion` was also timed from the `.ts` file to the MP4 in one command: 5.61 (5.45–5.85) for Remotion
+without its cache, 0.68 (0.68–0.69) for `hgb`.
+
+### File size and quality
+
+**Remotion compresses better.** Its default is x264 at CRF 18; `hgb` uses Apple's hardware encoder with a
+bitrate target. The SSIM here compares keyframes decoded from the MP4s with Remotion's lossless PNGs
+(1.0 is identical), as median and lowest:
+
+| Video | Encoder | Size | Average bitrate | SSIM |
+|---|---|---:|---:|---:|
+| `HelloMotion` | Remotion | 0.68 MB | 1,083 kbps | 0.9974, lowest 0.9970 |
+| | `hgb` | 1.18 MB | 1,882 kbps | 0.9940, lowest 0.9938 |
+| `SlidesCaptions` | Remotion | 0.89 MB | 709 kbps | 0.9995, lowest 0.9992 |
+| | `hgb` | 1.83 MB | 1,461 kbps | 0.9963, lowest 0.9955 |
+| | `hgb --vfr-holds` | 1.49 MB | 1,189 kbps | 0.9963, lowest 0.9955 |
+| `HgbLaunch` | Remotion | 3.61 MB | 481 kbps | 0.9992, lowest 0.9972 |
+| | `hgb` | 9.61 MB | 1,281 kbps | 0.9952, lowest 0.9900 |
+| | `hgb --bitrate 481227` | 3.54 MB | 473 kbps | 0.9945, lowest 0.9893 |
+| | `hgb --bitrate 481227 --vfr-holds` | 3.51 MB | 468 kbps | 0.9944, lowest 0.9893 |
+
+- By default, files of `hgb` are 1.7 to 2.7 times as large. The 8 Mbps default is a target that these flat
+  pictures never reach; footage-like scenes would, at about 60 MB per minute.
+- Most of the SSIM gap comes from how `hgb` paints, not from its encoder. Against its own lossless frames,
+  the `hgb` MP4 of `HgbLaunch` scores 0.9995, and 0.9985 at the matched size.
+- Remotion's hardware encoder (`--hardware-acceleration=required`) didn't change its time on
+  `SlidesCaptions`: 3.61 s, with a 3.68 MB file.
+
+### Memory
+
+Peak resident memory, in MB:
+
+| Video | Remotion, all processes | Remotion, largest process | `hgb` | Encoder service |
+|---|---:|---:|---:|---:|
+| `HelloMotion` | 2,201 | 736 | 111 | 19 |
+| `SlidesCaptions` | 2,266 | 739 | 114 | 21 |
+| `HgbLaunch` | 2,402 | 750 | 161 | 21 |
+
+Neither Remotion number is exact: the sum over Node, Chrome and FFmpeg counts shared pages once per process,
+and the largest process leaves out the others. `hgb` is one process, but macOS encodes for it in
+`VTEncoderXPCService`, which its number omits; the last column is what that service held. Sums and the
+service were sampled every 200 ms, so short peaks can be missed.
+
+### Accuracy
+
+`hgb verify examples/src/index.ts` compares 17 painted frames with Remotion's own PNGs, before any video
+encoding:
+
+| Composition | Keyframes | SSIM | Mean color error, of 255 |
+|---|---:|---:|---:|
+| `HelloMotion` | 4 | 0.9944–0.9978 | 0.25–0.54 |
+| `SlidesCaptions` | 5 | 0.9957–1.0000 | 0.00–0.62 |
+| `HgbLaunch` | 8 | 0.9904–0.9978 | 0.25–0.83 |
+| All | 17 | median 0.9957 | |
+
+The lowest is frame 750 of `HgbLaunch`, at **0.9904**: its small text sits one pixel higher than in Chrome.
+Elsewhere the differences are mostly at the edges of letters, where single pixels can be far off. `hgb`
+imitates how Chrome on macOS thickens text with constants fitted to Inter. The MP4s also go through a
+BT.709 color conversion, which these PNGs don't.
+
+### Method and caveats
+
+- Apple M5, 10 cores, 16 GB, macOS 27.2, on battery; Node 26.15.1, Bun 1.4.5, Blood 0.0.27. One machine:
+  yours will give other numbers.
+- 5 rounds for the short videos and 3 for the rest. Each round runs every variant once, in the reverse order
+  of the round before, with 4 s pauses. The load average was 3.4 at the start and 4.3 at the end.
+- An earlier session with 0.5 s pauses is not used. Remotion slowed down in the course of it, to 22.0 s for
+  `HgbLaunch` against 6.8 s for `hgb`, which would have flattered `hgb`.
+- Remotion ran with its defaults (concurrency 5 here, JPEG frames, CRF 18), `hgb` with 2 painting threads.
+- The three compositions use only what `hgb` supports, and `hgb` was tuned against the first two. They are
+  text and flat shapes; they say nothing about footage, images or 3D.
+- Motion Canvas isn't benchmarked here.
+
+### Where Remotion and Motion Canvas still win
+
+- **Everything a browser can draw**: full CSS, SVG, canvas, WebGL, Lottie, images and `<Video>`. `hgb`
+  supports a [subset](#what-works), and text only looks almost the same.
+- **Live preview** in Remotion Studio and the Motion Canvas editor. `hgb` has no preview.
+- **Platforms**: Linux, Windows, and Lambda for Remotion. `hgb` runs on Apple Silicon Macs only.
+- **Compression**: x264 gives better pictures at the same size, and Remotion has more codecs and formats.
 
 ## Requirements
 
-- macOS on Apple Silicon
-- [Blood](https://github.com/anomalyco/blood) 0.0.27, to build
+- macOS 15 or later on Apple Silicon
+- [Blood](https://github.com/anomalyco/blood) 0.0.27, only to build from source
 - [Bun](https://bun.sh) on your `PATH`, to bundle `.ts` and `.tsx` entry points
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/njiplak/hgb/main/install.sh | sh
+```
+
+This downloads the latest release, checks its SHA-256, installs it in `~/.hgb` and links `~/.local/bin/hgb`.
+It needs a public repository with a published release. Until then, build and install from a clone:
+
+```sh
+git clone https://github.com/njiplak/hgb.git
+cd hgb
+sh install.sh --from-source
+```
+
+`sh install.sh --help` lists the options, such as `--prefix` and `--version`.
+
+An installed `hgb` runs from any folder. It looks for its bundler and fonts in `$HGB_HOME` if that is set,
+then in the current folder if it is a checkout of this repository, then in `../share/hgb` next to the program.
 
 ## Build
 
@@ -94,7 +200,8 @@ The documentation is built into the binary, so it works offline and from any fol
 
 Scripts and AI agents can add `--json` to `hgb guide <topic>` and `hgb guide list`.
 
-Run everything else from the repository root: `hgb` finds its bundler and fonts there.
+The examples below use projects of this repository, so run them from its root. For your own project, pass
+the path of its entry point, from any folder.
 
 ```sh
 # What is in a project?
@@ -102,19 +209,20 @@ Run everything else from the repository root: `hgb` finds its bundler and fonts 
 
 # Remotion: render a composition, or a single frame
 ./out/hgb render examples/src/index.ts HelloMotion -o out/hello.mp4
+./out/hgb render examples/src/index.ts HgbLaunch -o out/launch.mp4   # one minute, 1,800 frames
 ./out/hgb still  examples/src/index.ts HelloMotion 75 -o out/hello.png
 
 # Motion Canvas: the project is a composition, and so is each scene
 ./out/hgb list   js/fixtures/mc/project.ts
 ./out/hgb render js/fixtures/mc/project.ts mc-fixture -o out/mc.mp4 --vfr-holds
 
-# Compare keyframes with Remotion's own
+# Compare 17 keyframes with Remotion's own
 ./out/hgb verify examples/src/index.ts
 ```
 
 | Option | Meaning |
 |---|---|
-| `--bitrate BPS` | Video bitrate, 8 Mbps by default and 100 Mbps at most. Flat, slide-like videos often look fine with much less |
+| `--bitrate BPS` | Video bitrate, a target of 8 Mbps by default and 100 Mbps at most. Flat, slide-like videos often look fine with much less |
 | `--vfr-holds` | Store still stretches as long frames: faster and smaller, with a variable frame rate |
 | `--audio PATH`, `--no-audio` | Replace or drop the sound track |
 | `--props JSON` | Remotion input props |
