@@ -86,7 +86,7 @@ Key flags:
 
 Good to know:
   - Remotion text is always Inter. A subset of CSS works, inline styles only.
-  - Motion Canvas: view.fill(...) is not painted; add a full-size <Rect> instead.
+  - Motion Canvas: view.fill(...) sets a scene's background, over the one in project.meta.
   - Most unsupported features stop with an error rather than draw something else.
 
 More: hgb guide list | hgb guide <topic> [--json] | hgb <command> --help
@@ -189,6 +189,11 @@ Read next to the file they belong to: project.meta for project.ts, intro.meta fo
 The defaults are 1920x1080 at 30 fps without a background. waitUntil("reveal") waits until 2.5 s
 into its scene. An event that is not in the .meta file does not wait at all.
 
+## Background
+view.fill('#101820') fills the frame of a scene with a color or a Gradient, and can be animated. It is
+painted over `background` of project.meta, which shows in scenes without a fill. Without either the
+frame is black.
+
 ## Audio
 makeProject({audio}) is encoded as AAC, shifted by audioOffset, and cut or padded to the video.
 Single scenes have none. --audio PATH replaces it, --no-audio drops it. Mono or stereo only.
@@ -203,9 +208,6 @@ if it is not installed); stix, katex, georgia, times, cambria or serif are STIX 
 Inter, or the TTF given with --sans-font.
 
 ## Limitations
-  - view.fill(...) is not painted and gives no error. Add a full-frame Rect first, or set
-    `background` in project.meta:
-      view.add(<Rect size={[1920, 1080]} fill={'#101820'} />);
   - No Img, Video, Code, Latex, SVG or Camera nodes, and no scene transitions.
   - No gradients on lines, text or partial circles; no conical gradients; no flex wrap.
   - No shaders, composite operations or smoothCorners. blur is the only filter.
@@ -363,8 +365,7 @@ Errors go to stderr as `hgb: <reason>` with exit code 1.
 
 ## Wrong picture
   Motion Canvas background is black
-      view.fill(...) is not painted. Add <Rect size={[1920, 1080]} fill={'#101820'} /> first, or set
-      `background` in project.meta.
+      Call view.fill('#101820') in every scene, or set `background` in project.meta.
   Text has another font or wraps elsewhere
       Remotion text is always Inter. Motion Canvas has one sans, one mono and one serif family: give
       your sans TTF with --sans-font, and install all four JetBrains Mono weights for mono.

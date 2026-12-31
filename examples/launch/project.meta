@@ -1,0 +1,5 @@
+{
+  "version": 0,
+  "shared": {"size": {"x": 1920, "y": 1080}, "background": "rgb(7,2,4)", "audioOffset": 0},
+  "rendering": {"fps": 30, "resolutionScale": 1}
+}

@@ -1156,7 +1156,10 @@ export function makeScene2D(first: any, second?: any): SceneDescription {
   return { runner: second ?? first };
 }
 
-/** The root node: canvas-sized, with its origin in the middle of the canvas. */
-export function createView(width: number, height: number): Layout {
-  return new Layout({ width, height, x: width / 2, y: height / 2 });
+/**
+ * The root node: canvas-sized, with its origin in the middle of the canvas. As in
+ * Motion Canvas it is a rectangle, so its fill covers the project's background.
+ */
+export function createView(width: number, height: number): Rect {
+  return new Rect({ width, height, x: width / 2, y: height / 2 });
 }

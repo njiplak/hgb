@@ -387,8 +387,11 @@ fn line_ascent(f: FontFace, font_size: f64, line_height_px: f64) -> f64 {
 }
 
 /// Height of a line box; `normal` is the rounded ascent plus descent (Inter has no line gap).
+/// Like Chrome, multiplies in single precision: 30 px at 1.4 is then exactly 42. In double
+/// precision it is just below, and rounding the half leading down would lift the text by 1 px.
 fn line_height_px(f: FontFace, font_size: f64, line_height: f32) -> f64 {
-    if line_height < 0.0 { whole(f.ascent_px(font_size)) + whole(f.descent_px(font_size)) } else { font_size * line_height.to_f64() }
+    if line_height < 0.0 { return whole(f.ascent_px(font_size)) + whole(f.descent_px(font_size)) }
+    (font_size.to_f32() * line_height).to_f64()
 }
 
 priv fn whole(x: f64) -> f64 { std.f64.floor(x + 0.5) }

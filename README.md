@@ -4,7 +4,7 @@
 
 `hgb` is a programmatic video renderer written in [Blood](https://github.com/anomalyco/blood). It runs
 your TypeScript scenes in an embedded QuickJS-NG, paints them with a SIMD 2D rasterizer and encodes
-them with Apple's hardware encoder. No Chrome, no Node, no FFmpeg: one 2.9 MB native binary.
+them with Apple's hardware encoder. No Chrome, no Node, no FFmpeg: one 3 MB native binary.
 
 The name is short for hemoglobin, the pigment that gives blood its color.
 
@@ -125,13 +125,12 @@ encoding:
 |---|---:|---:|---:|
 | `HelloMotion` | 4 | 0.9944–0.9978 | 0.25–0.54 |
 | `SlidesCaptions` | 5 | 0.9957–1.0000 | 0.00–0.62 |
-| `HgbLaunch` | 8 | 0.9904–0.9978 | 0.25–0.83 |
-| All | 17 | median 0.9957 | |
+| `HgbLaunch` | 8 | 0.9927–0.9978 | 0.25–0.66 |
+| All | 17 | median 0.9958 | |
 
-The lowest is frame 750 of `HgbLaunch`, at **0.9904**: its small text sits one pixel higher than in Chrome.
-Elsewhere the differences are mostly at the edges of letters, where single pixels can be far off. `hgb`
-imitates how Chrome on macOS thickens text with constants fitted to Inter. The MP4s also go through a
-BT.709 color conversion, which these PNGs don't.
+The lowest is frame 150 of `HgbLaunch`, at **0.9927**. The differences are mostly at the edges of letters,
+where single pixels can be far off. `hgb` imitates how Chrome on macOS thickens text with constants fitted
+to Inter. The MP4s also go through a BT.709 color conversion, which these PNGs don't.
 
 ### Method and caveats
 
@@ -167,7 +166,8 @@ curl -fsSL https://raw.githubusercontent.com/njiplak/hgb/main/install.sh | sh
 ```
 
 This downloads the latest release, checks its SHA-256, installs it in `~/.hgb` and links `~/.local/bin/hgb`.
-It needs a public repository with a published release. Until then, build and install from a clone:
+
+To build it yourself instead, which needs the Blood compiler:
 
 ```sh
 git clone https://github.com/njiplak/hgb.git
@@ -220,6 +220,17 @@ the path of its entry point, from any folder.
 ./out/hgb verify examples/src/index.ts
 ```
 
+[examples/launch/](examples/launch/) is a 42-second launch trailer in Motion Canvas, with 3D polygons projected
+in TypeScript and a generated soundtrack. With `hgb` installed, from the root of this repository:
+
+```sh
+bun examples/launch/make-audio.mjs out/hgb-launch-audio.wav
+hgb render examples/launch/project.ts hgb-launch --audio out/hgb-launch-audio.wav --bitrate 6000000 -o out/hgb-launch-trailer.mp4
+```
+
+It is much heavier than the benchmarked videos, with projected 3D and large glows. On an Apple M5 its
+1,261 frames take 18 to 20 s (64 to 70 fps), and memory peaks at around 750 MB.
+
 | Option | Meaning |
 |---|---|
 | `--bitrate BPS` | Video bitrate, a target of 8 Mbps by default and 100 Mbps at most. Flat, slide-like videos often look fine with much less |
@@ -250,8 +261,7 @@ the project's audio.
   state updates or effects: a frame has to follow from `useCurrentFrame()`. Remotion's `<Audio>` isn't
   supported; use `--audio`.
 - **A subset of Motion Canvas.** No `Img`, `Video`, `Code` or `Latex`, no flex wrapping, and no gradients on
-  lines or text. A fill set on the scene's `view` isn't painted: use a full-size `Rect`, or the background in
-  the project's settings. Transitions between scenes aren't supported.
+  lines or text. Transitions between scenes aren't supported.
 - **Known fonts only.** Remotion text is always Inter. Motion Canvas has a sans-serif (Inter, or
   `--sans-font`), a monospace (JetBrains Mono if installed, otherwise Courier New) and a serif family (STIX
   Two Text).

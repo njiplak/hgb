@@ -72,7 +72,8 @@ test "every reference frame of the examples looks like Chrome's" {
             let want = try { raster.decode_png(png)? } catch { _ => fail AppError { text: "cannot decode ${k.want}" } }
             let i = comps.find_index { c => c.id == k.id } ?? fail AppError { text: "no composition ${k.id}" }
             let got = StillPainter.paint(mut p, js, comps[i], "", k.frame)?
-            assert raster.compute_ssim(got, want).ssim > 0.99
+            // Small text that sits 1 px off costs a frame more than this.
+            assert raster.compute_ssim(got, want).ssim > 0.992
         }
     }
 }
@@ -118,7 +119,7 @@ test "video: held frames are painted once, and errors stop every thread" {
 
 priv const PROJECT: str = "js/fixtures/mc/project.ts"
 
-priv fn red_at(c: raster.Canvas, x: u32, y: u32) -> u32 { c.pixel(x, y) & 255 }
+priv fn red_at(c: raster.Canvas, x: u32, y: u32) -> u32 { c.pixel(x, y) >> 24 }
 
 test "Motion Canvas: list, stills and mirrored dashes" {
     provide { std.sys.Host, Qjs, Mc } {
@@ -142,6 +143,75 @@ test "Motion Canvas: list, stills and mirrored dashes" {
                 assert std.num.max(a, b) - std.num.min(a, b) <= 24
             }
         }
+    }
+}
+
+/// Asserts that all four corners of a frame have the color `rgba`.
+priv fn assert_corners(c: raster.Canvas, rgba: u32) {
+    for (x, y) in [(0u32, 0u32), (c.width - 1, 0u32), (0u32, c.height - 1), (c.width - 1, c.height - 1)] {
+        assert c.pixel(x, y) == rgba
+    }
+}
+
+test "Motion Canvas: view.fill paints the background" {
+    provide { std.sys.Host, Qjs, Mc } {
+        let (code, engine) = load_code(PROJECT, .None, repo()?)?
+        let fonts = Fonts.load(FONTS, engine, "")?
+        let js = JsEngine.open(code, engine, fonts.faces)?
+        defer JsEngine.close(move js)
+        let p = StillPainter.new(engine, fonts)?
+        let c = StillPainter.paint(mut p, js, js.composition("first", "", true)?, "", 0)?
+        // Below the scene's own box.
+        assert_corners(c, 0x101820ff)
+        assert red_at(c, 660, 540) == 255
+    }
+}
+
+priv const FILLS: str = r#"
+import {Circle, Gradient, makeScene2D} from '@motion-canvas/2d';
+import {createSignal, makeProject, waitFor} from '@motion-canvas/core';
+
+const scene = (name, run) => ({...makeScene2D(run), name, meta: {}});
+export default makeProject({
+  name: 'fills',
+  scenes: [
+    scene('unset', function* (view) {
+      view.add(<Circle size={10} fill={'white'} />);
+      yield* waitFor(1);
+    }),
+    scene('signal', function* (view) {
+      const color = createSignal('#ff0000');
+      view.fill(() => color());
+      yield* waitFor(0.5);
+      color('#101820');
+      yield* waitFor(0.5);
+    }),
+    scene('gradient', function* (view) {
+      view.fill(new Gradient({from: [0, -90], to: [0, 90], stops: [{offset: 0, color: '#000000'}, {offset: 1, color: '#ffffff'}]}));
+      yield* waitFor(1);
+    }),
+  ],
+});
+"#
+
+test "Motion Canvas: view.fill covers the project's background" {
+    provide { std.sys.Host, Qjs, Mc } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write(tmp.join("fills.tsx")?, std.bytes.of_str(FILLS))?
+        let meta = r#"{"shared":{"size":{"x":320,"y":180},"background":"rgb(0,0,255)"}}"#
+        std.sys.Fs.write(tmp.join("fills.meta")?, std.bytes.of_str(meta))?
+        let (code, engine) = load_code(tmp.join("fills.tsx")?, .None, repo()?)?
+        let fonts = Fonts.load(FONTS, engine, "")?
+        let js = JsEngine.open(code, engine, fonts.faces)?
+        defer JsEngine.close(move js)
+        let p = StillPainter.new(engine, fonts)?
+        for (id, frame, rgba) in [("unset", 5u32, 0x0000ffffu32), ("signal", 5u32, 0xff0000ffu32), ("signal", 20u32, 0x101820ffu32)] {
+            assert_corners(StillPainter.paint(mut p, js, js.composition(id, "", true)?, "", frame)?, rgba)
+        }
+        let c = StillPainter.paint(mut p, js, js.composition("gradient", "", true)?, "", 5)?
+        assert red_at(c, 0, 0) < 4 && red_at(c, 319, 179) > 251
+        assert red_at(c, 160, 90) > 120 && red_at(c, 160, 90) < 136
     }
 }
 
