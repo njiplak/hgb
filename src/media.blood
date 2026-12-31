@@ -1,0 +1,111 @@
+namespace hgb
+
+// Reads the files that a draw list shows, before it is painted: the rasterizer does no I/O.
+
+/// Bytes of decoded images one painter keeps. Beyond that it starts over, so a sequence of a thousand
+/// pictures does not stay in memory.
+priv const IMAGE_BUDGET: u64 = 268435456
+
+/// Open video files one painter keeps when no picture needs more at once.
+priv const MAX_REELS: u64 = 8
+
+/// A video file and the time of the frame that the rasterizer has of it.
+priv linear struct Reel { path: str, time_sec: f64, round: u64, decoder: VideoDecoder }
+
+priv fn Reel.close(move reel: Reel) needs { VideoDec } {
+    let Reel { decoder, .. } = move reel
+    VideoDecoder.close(move decoder)
+}
+
+/// The videos of one painter. A reel's frame is registered under its number rather than its path, so
+/// that one picture can show several moments of a file, and memory stays bounded.
+priv linear struct Reels {
+    all: Vec<Reel>,
+    /// Number of the picture being painted.
+    round: u64,
+    rgba: Vec<u8>,
+}
+
+fn Reels.new() -> Reels { Reels { all: Vec.new_linear<Reel>(), round: 0, rgba: [] } }
+
+fn Reels.close(move reels: Reels) needs { VideoDec } {
+    let Reels { all, .. } = move reels
+    Vec.drain_with(move all) { move reel => Reel.close(move reel) }
+}
+
+priv fn reel_name(at: u64) -> str { "video $at" }
+
+/// Makes everything that `list` shows known to the rasterizer.
+fn load_media(mut r: raster.Rasterizer, mut reels: Reels, mut list: raster.DrawList) needs { VideoDec, std.sys.Fs } fails { AppError } {
+    load_images(mut r, list)?
+    load_videos(mut r, mut reels, mut list)?
+}
+
+priv fn load_images(mut r: raster.Rasterizer, list: raster.DrawList) needs { std.sys.Fs } fails { AppError } {
+    let full = r.image_bytes() > IMAGE_BUDGET
+    for c in list.cmds {
+        if c is .DrawImage { path, .. } {
+            if r.has_image(path) { continue }
+            if full {
+                r.clear_images()
+                full = false
+                // Some of the images before this one may be gone now.
+                load_images(mut r, list)?
+                return
+            }
+            let bytes = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { kind, .. } => fail AppError { text: "cannot read the image $path: $kind" }
+            }
+            try { r.register_image_bytes(path, bytes)? } catch {
+                _ => fail AppError { text: "cannot decode the image $path; it has to be a PNG, JPEG, WebP or BMP file" }
+            }
+        }
+    }
+}
+
+priv fn load_videos(mut r: raster.Rasterizer, mut reels: Reels, mut list: raster.DrawList) needs { VideoDec } fails { AppError } {
+    reels.round = reels.round + 1
+    for i in 0..list.cmds.len() {
+        if !(list.cmds[i] is .DrawVideo { .. }) { continue }
+        match std.mem.replace(mut list.cmds[i], .PopLayer) {
+            .DrawVideo { x, y, w, h, radius, object_fit, opacity, time_sec, path } => {
+                let at = reels.find(path, time_sec)?
+                if reels.all[at].time_sec != time_sec {
+                    try { reels.all[at].decoder.frame_at(time_sec, mut reels.rgba)? } catch {
+                        AppError { text } => fail AppError { text: "$path: $text" }
+                    }
+                    r.set_video_frame(reel_name(at), reels.all[at].decoder.width, reels.all[at].decoder.height, reels.rgba)
+                    reels.all[at].time_sec = time_sec
+                }
+                reels.all[at].round = reels.round
+                list.cmds[i] = .DrawVideo { x, y, w, h, radius, object_fit, opacity, time_sec, path: reel_name(at) }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The reel for a moment of a file: the one that shows it, else the closest one that this picture does
+/// not use yet, else a new one.
+priv fn Reels.find(mut reels: Reels, path: str, time_sec: f64) -> u64 needs { VideoDec } fails { AppError } {
+    let best: Option<u64> = .None
+    let distance = std.f64.INFINITY
+    // The one unused for longest.
+    let oldest = 0u64
+    for i in 0..reels.all.len() {
+        if reels.all[i].round < reels.all[oldest].round { oldest = i }
+        if reels.all[i].path != path { continue }
+        if reels.all[i].time_sec == time_sec { return i }
+        let d = std.f64.abs(reels.all[i].time_sec - time_sec)
+        if reels.all[i].round != reels.round && (best.is_none() || d < distance) { best = .Some(i); distance = d }
+    }
+    if best is .Some(i) { return i }
+    // No frame has this time.
+    let reel = Reel { path: path.clone(), time_sec: std.f64.NAN, round: reels.round, decoder: VideoDecoder.open(path)? }
+    if reels.all.len() < MAX_REELS || reels.all[oldest].round == reels.round {
+        reels.all.push_linear(move reel)
+        return reels.all.len() - 1
+    }
+    Reel.close(std.mem.replace(mut reels.all[oldest], move reel))
+    oldest
+}

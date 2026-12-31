@@ -1,5 +1,7 @@
 // QuickJS-NG bridge: runs a bundle built by js/bundle.mjs and serializes frames
-// as Binary Scene IR ("SIR1"). See docs/CONTRACT.md sections 1 and 2A.
+// as Binary Scene IR ("SIR1"). See docs/CONTRACT.md sections 1 and 2A, and
+// docs/V02_CONTRACT.md sections 1B and 2C. On macOS, link with ImageIO and
+// CoreFoundation, which read the sizes of images.
 //
 // Each handle owns an independent runtime, so calls on distinct handles may run
 // concurrently. A single handle may move between threads but must not be used by
@@ -22,7 +24,7 @@ void qjs_free(uint64_t handle);
 // Returns 0 on success, non-zero on JS exception (check qjs_last_error).
 int32_t qjs_load_bundle(uint64_t handle, const uint8_t *code_ptr, size_t code_len);
 
-// The next two return the number of bytes written, -1 on error, or -needed_bytes
+// The functions below return the number of bytes written, -1 on error, or -needed_bytes
 // (always <= -2) when out_len is too small, in which case nothing is written.
 
 // Write JSON metadata for all registered compositions:
@@ -39,6 +41,26 @@ int64_t qjs_render_frame(
     const uint8_t *comp_id_ptr, size_t comp_id_len,
     const uint8_t *props_json_ptr, size_t props_json_len,
     int32_t frame,
+    uint8_t *out_ptr, size_t out_len
+);
+
+// List the faces that loadFont() registered, for the font_family_id of SIR1 nodes:
+// [{"familyId":1,"family":"MyFont","weight":400,"italic":false,"path":"/abs/font.ttf"}, ...]
+// Ids run from 1 to 255 in the order of registration, so every handle that runs the
+// same bundle agrees on them. A family of only the default Inter files keeps id 0
+// and is not listed. All faces are known once the bundle is loaded.
+int64_t qjs_list_fonts(uint64_t handle, uint8_t *out_ptr, size_t out_len);
+
+// List what sounds in `comp_id` (<Audio> and unmuted videos), by start time:
+// [{"path":"/abs/a.wav","timelineStartSec":0,"sourceTrimStartSec":0,"durationSec":5,"volume":1}, ...]
+// Evaluates every frame, unless the bundle has no such component. A volume that
+// changes gives one clip per value. Loops give one clip per round. A clip whose
+// source plays faster or slower also has "playbackRate"; its durationSec is still
+// in seconds of the output video.
+int64_t qjs_list_audio_clips(
+    uint64_t handle,
+    const uint8_t *comp_id_ptr, size_t comp_id_len,
+    const uint8_t *props_json_ptr, size_t props_json_len,
     uint8_t *out_ptr, size_t out_len
 );
 

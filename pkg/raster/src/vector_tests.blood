@@ -210,6 +210,25 @@ priv fn encode_dlr1(l: DrawList, mut sizes: Vec<u64>) -> Vec<u8> {
             .PopClip => b.push(13u8),
             .PushBlur { radius } => { b.push(14u8); put_f32s(mut b, [radius]) },
             .PopBlur => b.push(15u8),
+            .DrawImage { x, y, w, h, radius, object_fit, opacity, path } => {
+                b.push(16u8)
+                put_f32s(mut b, [x, y, w, h, radius])
+                b.push(object_fit)
+                b.push(0u8)
+                put_f32s(mut b, [opacity])
+                b.push_u32_le(path.len().to_u32())
+                b.push_str(path)
+            },
+            .DrawVideo { x, y, w, h, radius, object_fit, opacity, time_sec, path } => {
+                b.push(17u8)
+                put_f32s(mut b, [x, y, w, h, radius])
+                b.push(object_fit)
+                b.push(0u8)
+                put_f32s(mut b, [opacity])
+                b.push_u64_le(std.f64.to_bits(time_sec))
+                b.push_u32_le(path.len().to_u32())
+                b.push_str(path)
+            },
         }
         sizes.push(b.len() - start - 1u64)
     }

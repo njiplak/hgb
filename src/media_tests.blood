@@ -1,0 +1,345 @@
+namespace hgb
+
+// Real files through the whole program: pictures, drawings, videos, sound and fonts, for both engines.
+
+priv const RED: u32 = 0xe02020ff
+priv const GREEN: u32 = 0x20c040ff
+priv const BLUE: u32 = 0x2040e0ff
+
+/// Largest difference of a color channel.
+priv fn channel_gap(a: u32, b: u32) -> u32 {
+    let worst = 0u32
+    for shift in [24u32, 16u32, 8u32] {
+        let (x, y) = ((a >> shift) & 255, (b >> shift) & 255)
+        worst = std.num.max(worst, std.num.max(x, y) - std.num.min(x, y))
+    }
+    worst
+}
+
+/// Asserts a pixel up to what two rounds of 4:2:0 compression do to a flat color.
+priv fn assert_near(c: raster.Canvas, x: u32, y: u32, rgba: u32) { assert channel_gap(c.pixel(x, y), rgba) <= 12 }
+
+priv fn flat(w: u32, h: u32, rgba: u32) -> raster.Canvas {
+    let c = raster.Canvas.new(w, h)
+    c.clear(rgba)
+    c
+}
+
+/// A silent video of one flat color after the other, 15 frames each at 30 fps.
+priv fn write_clip(path: str, colors: [u32], format: VideoFormat) needs { VideoEnc } fails { AppError } {
+    let frames = (colors.len() * 15).to_u32()
+    let w = Mp4Writer.open(path, Composition { id: "clip", width: 160, height: 96, fps: 30, durationInFrames: frames }, format)?
+    try { for c in colors { w.write(flat(160, 96, c).pixels, 14)? } } catch { e => { w.abandon(); fail e } }
+    w.finish()?
+}
+
+/// The frame of a video file at `time_sec`.
+priv fn decode_at(path: str, time_sec: f64) -> raster.Canvas needs { VideoDec } fails { AppError } {
+    let d = VideoDecoder.open(path)?
+    defer VideoDecoder.close(move d)
+    let c = raster.Canvas.new(d.width, d.height)
+    d.frame_at(time_sec, mut c.pixels)?
+    c
+}
+
+/// Opens a project the way the commands do.
+priv fn open_project(a: Args, entry: str) -> (JsEngine, Fonts) needs { Qjs, Mc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
+    let roots = repo()?
+    let (code, engine) = load_code(entry, .None, roots)?
+    let fonts = load_fonts(a, engine, roots)?
+    let js = JsEngine.open(code, engine, fonts.faces)?
+    try { fonts.add_project_faces(js.custom_faces()?)? } catch {
+        AppError { text } => { JsEngine.close(move js); fail AppError { text } },
+        std.sys.IoError { path, kind } => { JsEngine.close(move js); fail std.sys.IoError { path, kind } },
+    }
+    (move js, move fonts)
+}
+
+priv const REMOTION: str = r#"
+import { loadFont } from "@remotion/fonts";
+import { AbsoluteFill, Audio, Composition, Img, OffthreadVideo, registerRoot, Sequence, staticFile, Video } from "remotion";
+
+loadFont({ family: "Heavy", url: staticFile("heavy.ttf") });
+
+const Scene = () => (
+  <AbsoluteFill style={{ backgroundColor: '#000000' }}>
+    <Img src={staticFile("pic.png")} style={{ position: "absolute", left: 0, top: 0, width: 80, height: 80 }} />
+    <svg viewBox="0 0 10 10" style={{ position: "absolute", left: 100, top: 0, width: 80, height: 80 }}>
+      <rect width="10" height="10" fill={'#20c040'} />
+      <circle cx="5" cy="5" r="2" fill={'#2040e0'} />
+    </svg>
+    <OffthreadVideo src={staticFile("clip.mp4")} style={{ position: "absolute", left: 0, top: 100, width: 160, height: 96 }} />
+    <Video src={staticFile("clip.mp4")} startFrom={15} style={{ position: "absolute", left: 160, top: 100, width: 160, height: 96 }} />
+    <div style={{ position: "absolute", left: 200, top: 0, fontSize: 40, color: '#ffffff', fontFamily: "Heavy" }}>Hill</div>
+    <div style={{ position: "absolute", left: 200, top: 50, fontSize: 40, color: '#ffffff' }}>Hill</div>
+    <Sequence from={6}>
+      <Audio src={staticFile("tone.wav")} volume={0.5} />
+      <Audio src={staticFile("tone.wav")} startFrom={3} />
+    </Sequence>
+  </AbsoluteFill>
+);
+const Fast = () => <Audio src={staticFile("tone.wav")} playbackRate={2} />;
+const Broken = () => <Img src={staticFile("notes.png")} style={{ width: 8, height: 8 }} />;
+const Missing = () => <Img src={staticFile("missing.png")} style={{ width: 8, height: 8 }} />;
+const NoVideo = () => <OffthreadVideo muted src={staticFile("notes.png")} style={{ width: 8, height: 8 }} />;
+
+const SIZE = { width: 320, height: 200, fps: 30 };
+registerRoot(() => (
+  <>
+    <Composition id="Scene" component={Scene} durationInFrames={24} {...SIZE} />
+    <Composition id="Fast" component={Fast} durationInFrames={5} {...SIZE} />
+    <Composition id="Broken" component={Broken} durationInFrames={5} {...SIZE} />
+    <Composition id="Missing" component={Missing} durationInFrames={5} {...SIZE} />
+    <Composition id="NoVideo" component={NoVideo} durationInFrames={5} {...SIZE} />
+  </>
+));
+"#
+
+/// White in a box, summed over its pixels.
+priv fn ink(c: raster.Canvas, x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
+    let sum = 0u64
+    for y in y0..y1 { for x in x0..x1 { sum = sum + red_at(c, x, y).to_u64() } }
+    sum
+}
+
+/// What frame `frame` of the Remotion scene has to look like.
+priv fn assert_scene(c: raster.Canvas, frame: u32) {
+    assert_near(c, 40, 40, RED)
+    assert_near(c, 105, 40, GREEN)
+    assert_near(c, 140, 40, BLUE)
+    // The same file at two moments of one frame.
+    assert_near(c, 80, 150, if frame < 15 { RED } else { GREEN })
+    assert_near(c, 240, 150, if frame < 15 { GREEN } else { BLUE })
+    let (heavy, regular) = (ink(c, 200, 0, 320, 48), ink(c, 200, 50, 320, 98))
+    assert regular > 20000 && heavy > regular * 5 / 4
+}
+
+test "Remotion: images, drawings, videos, sound and fonts from files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc, VideoDec } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write(tmp.join("package.json")?, std.bytes.of_str("{}"))?
+        std.sys.Fs.write(tmp.join("index.tsx")?, std.bytes.of_str(REMOTION))?
+        let public = tmp.join("public")?
+        save_png(std.path.join(public, "pic.png"), flat(20, 20, RED))?
+        std.sys.Fs.write(std.path.join(public, "notes.png"), std.bytes.of_str("not a picture"))?
+        std.sys.Fs.write(std.path.join(public, "tone.wav"), tone())?
+        std.sys.Fs.write(std.path.join(public, "heavy.ttf"), std.sys.Fs.read(std.path.join(FONTS, "Inter_800ExtraBold.ttf"))?)?
+        write_clip(std.path.join(public, "clip.mp4"), [RED, GREEN, BLUE], VideoFormat {})?
+
+        let (js, fonts) = open_project(Args {}, tmp.join("index.tsx")?)?
+        defer JsEngine.close(move js)
+        let faces = js.custom_faces()?
+        assert faces.len() == 1 && faces[0].family == "Heavy" && faces[0].familyId == 1 && fonts.faces.len() == 1
+
+        let comp = js.composition("Scene", "", true)?
+        let p = StillPainter.new(.Remotion, fonts)?
+        defer StillPainter.close(move p)
+        // Back and forth.
+        for frame in [0u32, 20u32, 3u32] {
+            let png = tmp.join("still.png")?
+            save_png(png, StillPainter.paint(mut p, js, comp, "", frame)?)?
+            let bytes = std.sys.Fs.read(png)?
+            assert_scene(try { raster.decode_png(bytes)? } catch { _ => fail AppError { text: "cannot decode the still" } }, frame)
+        }
+
+        let clips = js.audio_clips("Scene", "")?
+        assert clips.len() == 2 && clips[0].volume == 0.5 && clips[0].timelineStartSec == 0.2 && clips[1].sourceTrimStartSec == 0.1
+        let out = tmp.join("out.mp4")?
+        for (sound, has_sound) in [(Sound.Project, true), (Sound.Silent, false), (Sound.File { path: std.path.join(public, "tone.wav") }, true)] {
+            assert render_video(js, comp, "", fonts, out, RenderOptions { sound: sound.clone(), workers: 3 })?.frames == 24
+            for frame in [0u32, 14u32, 15u32, 23u32] { assert_scene(decode_at(out, frame.to_f64() / 30.0)?, frame) }
+            let mp4 = std.text.from_utf8_lossy(std.sys.Fs.read(out)?)
+            assert mp4.contains("avc1") && mp4.contains("mp4a") == has_sound
+        }
+        // Sound at another speed is left out, which is not an error.
+        let _ = render_video(js, js.composition("Fast", "", true)?, "", fonts, out, RenderOptions {})?
+        assert !std.text.from_utf8_lossy(std.sys.Fs.read(out)?).contains("mp4a")
+
+        for (id, sound, words) in [
+            ("Broken", Sound.Project, "cannot decode the image"),
+            ("Missing", Sound.Project, "cannot read the image"),
+            ("NoVideo", Sound.Project, "cannot read the video"),
+            ("Scene", Sound.File { path: std.path.join(public, "clip.mp4") }, "clip.mp4 has no sound"),
+        ] {
+            let message = try { let _ = render_video(js, js.composition(id, "", true)?, "", fonts, out, RenderOptions { sound: sound.clone() })?; "" } catch { AppError { text } => text }
+            assert message.contains(words) && message.contains(public)
+        }
+    }
+}
+
+priv const MOTION_CANVAS: str = r#"
+import {Img, Rect, Txt, Video, makeScene2D} from '@motion-canvas/2d';
+import {createRef, makeProject, waitFor} from '@motion-canvas/core';
+import pic from './pic.png';
+import clip from './clip.mp4';
+import tone from './tone.wav';
+
+const scene = (name, run) => ({...makeScene2D(run), name, meta: {}});
+export default makeProject({
+  name: 'media',
+  audio: tone,
+  scenes: [
+    scene('files', function* (view) {
+      const video = createRef();
+      view.add(<Img src={pic} x={-120} y={-60} width={80} height={80} />);
+      view.add(<Video ref={video} src={clip} x={-80} y={52} width={160} height={96} />);
+      view.add(<Txt text={'Hill'} x={100} y={-60} fontSize={40} fill={'white'} fontFamily={'Inter ExtraBold'} />);
+      view.add(<Txt text={'Hill'} x={100} y={0} fontSize={40} fill={'white'} fontFamily={'sans-serif'} />);
+      video().play();
+      yield* waitFor(0.8);
+    }),
+  ],
+});
+"#
+
+priv fn assert_files(c: raster.Canvas, frame: u32) {
+    assert_near(c, 40, 40, RED)
+    assert_near(c, 80, 150, if frame < 15 { GREEN } else { BLUE })
+    assert channel_gap(c.pixel(300, 190), 0x000000ff) <= 4
+}
+
+test "Motion Canvas: images, videos, sound and fonts from files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc, VideoDec } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write(tmp.join("project.tsx")?, std.bytes.of_str(MOTION_CANVAS))?
+        std.sys.Fs.write(tmp.join("project.meta")?, std.bytes.of_str(r#"{"shared":{"size":{"x":320,"y":200}}}"#))?
+        std.sys.Fs.write(tmp.join("tone.wav")?, tone())?
+        save_png(tmp.join("pic.png")?, flat(20, 20, RED))?
+        write_clip(tmp.join("clip.mp4")?, [GREEN, BLUE], VideoFormat {})?
+
+        let heavy = std.path.join(FONTS, "Inter_800ExtraBold.ttf")
+        let (js, fonts) = open_project(Args { fonts: [heavy] }, tmp.join("project.tsx")?)?
+        defer JsEngine.close(move js)
+        let p = StillPainter.new(.MotionCanvas, fonts)?
+        defer StillPainter.close(move p)
+        let comp = js.composition("media", "", false)?
+        for frame in [20u32, 2u32] {
+            let c = StillPainter.paint(mut p, js, comp, "", frame)?
+            assert_files(c, frame)
+            let (bold, regular) = (ink(c, 200, 10, 320, 70), ink(c, 200, 70, 320, 130))
+            assert regular > 20000 && bold > regular * 5 / 4
+        }
+
+        let out = tmp.join("out.mp4")?
+        assert render_video(js, comp, "", fonts, out, RenderOptions {})?.frames >= 24
+        for frame in [0u32, 14u32, 15u32, 23u32] { assert_files(decode_at(out, frame.to_f64() / 30.0)?, frame) }
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(out)?).contains("mp4a")
+        // The project's track is one of the clips, so it is mixed in once.
+        let clips = js.audio_clips("media", "")?
+        assert clips.len() == 1 && clips[0].path.ends_with("tone.wav")
+        assert js.audio_clips("files", "")?.is_empty()
+    }
+}
+
+test "HEVC at constant quality decodes to the painted pixels" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc, VideoDec } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = parse_args(["render", "x.ts", "Id", "--codec", "hevc", "--quality", "0.60"])?
+        let (js, fonts) = open_project(Args {}, FIXTURES)?
+        defer JsEngine.close(move js)
+        let comp = js.composition("Steps", "", true)?
+        let p = StillPainter.new(.Remotion, fonts)?
+        defer StillPainter.close(move p)
+        let out = tmp.join("steps.mp4")?
+        for vfr_holds in [false, true] {
+            assert render_video(js, comp, "", fonts, out, RenderOptions { format: a.format, vfr_holds })?.frames == 95
+            let bytes = std.sys.Fs.read(out)?
+            assert std.text.from_utf8_lossy(bytes).contains("hvc1")
+            for frame in [0u32, 47u32, 94u32] {
+                let want = StillPainter.paint(mut p, js, comp, "", frame)?
+                let got = decode_at(out, frame.to_f64() / 30.0)?
+                assert got.width == comp.width && got.height == comp.height
+                let d = raster.compute_ssim(got, want)
+                assert d.ssim > 0.97 && d.mae_r < 3.0 && d.mae_g < 3.0 && d.mae_b < 3.0
+            }
+        }
+    }
+}
+
+test "the encoder is only given safe rates" {
+    provide { std.sys.Host, VideoEnc } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let comp = Composition { id: "x", width: 64, height: 64, fps: 30, durationInFrames: 1 }
+        for format in [
+            VideoFormat { bitrate_bps: MAX_BITRATE_BPS + 1 }, VideoFormat { quality: 0.901 }, VideoFormat { codec: .Hevc, quality: 1.0 },
+            VideoFormat { quality: 0.005 }, VideoFormat { quality: -0.5 }, VideoFormat { quality: std.f32.NAN },
+        ] {
+            let message = try { Mp4Writer.abandon(Mp4Writer.open(tmp.join("x.mp4")?, comp, format)?); "" } catch { AppError { text } => text, _ => ? }
+            assert message.contains("must be")
+        }
+        assert !std.sys.Fs.exists(tmp.join("x.mp4")?)?
+    }
+}
+
+test "arguments: codec, quality and fonts" {
+    let plain = parse_args([])?.format
+    assert plain.codec == .H264 && plain.bitrate_bps == 0 && plain.quality == 0.0
+    let hevc = parse_args(["--codec", "hevc"])?.format
+    assert hevc.codec == .Hevc && hevc.quality == 0.65
+    let rated = parse_args(["--bitrate", "3000000", "--codec", "hevc"])?.format
+    assert rated.codec == .Hevc && rated.quality == 0.0 && rated.bitrate_bps == 3000000
+    let h264 = parse_args(["--codec", "h264", "--quality", "0.9"])?.format
+    assert h264.codec == .H264 && h264.quality == MAX_QUALITY
+    assert parse_args(["--quality", "0.01"])?.format.quality == MIN_QUALITY
+    for bad in ["0", "0.009", "0.900001", "0.91", "1", "-0.5", "nan", "inf", "high", ""] {
+        let message = try { let _ = parse_args(["--quality", bad.clone()])?; "" } catch { AppError { text } => text }
+        assert message.contains("0.01..=0.90")
+    }
+    assert (try parse_args(["--codec", "av1"])).is_err()
+    assert (try parse_args(["--quality", "0.5", "--bitrate", "1000000"])).is_err()
+    assert parse_args(["--font", "a.ttf", "--font", "b.ttf"])?.fonts == ["a.ttf", "b.ttf"]
+}
+
+test "font files: family, weights and style" {
+    provide { std.sys.Host } {
+        let heavy = font_info(std.sys.Fs.read(std.path.join(FONTS, "Inter_800ExtraBold.ttf"))?)
+        assert heavy.family.starts_with("inter") && heavy.weights == [800u16] && !heavy.italic
+        let variable = font_info(std.sys.Fs.read(SANS_FONT)?)
+        assert variable.weights.len() == 9 && variable.weights[0] == 100 && variable.family.starts_with("inter")
+        for bytes in [b"no".to_vec(), b"no font".to_vec(), b"\0\x01\0\0\xff\xff".to_vec()] { assert font_info(bytes).family.is_empty() }
+    }
+}
+
+priv fn film(path: str, time_sec: f64) -> raster.DrawCmd {
+    .DrawVideo { x: 0.0, y: 0.0, w: 160.0, h: 96.0, radius: 0.0, object_fit: 0, opacity: 1.0, time_sec, path: path.clone() }
+}
+
+test "painters keep few videos open and forget old images" {
+    provide { std.sys.Host, VideoEnc, VideoDec } {
+        let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fonts = Fonts.load(FONTS, .Remotion, "")?
+        let r = Fonts.rasterizer(fonts)?
+        let reels = Reels.new()
+        defer Reels.close(move reels)
+        for i in 0u64..MAX_REELS + 2 {
+            let path = tmp.join("$i.mp4")?
+            write_clip(path, [if i % 2 == 0 { RED } else { GREEN }], VideoFormat {})?
+            let list = raster.DrawList { cmds: [film(path, 0.1)] }
+            load_media(mut r, mut reels, mut list)?
+            let c = raster.Canvas.new(160, 96)
+            r.render(list, mut c)
+            assert_near(c, 80, 48, if i % 2 == 0 { RED } else { GREEN })
+        }
+        assert reels.all.len() == MAX_REELS
+        // One picture may need more; a moment shown twice is decoded once.
+        let path = tmp.join("0.mp4")?
+        let many: Vec<raster.DrawCmd> = [film(path, 0.0)]
+        for i in 0u64..MAX_REELS + 1 { many.push(film(path, i.to_f64() / 30.0)) }
+        let list = raster.DrawList { cmds: move many }
+        load_media(mut r, mut reels, mut list)?
+        assert reels.all.len() >= MAX_REELS + 1
+
+        let png = tmp.join("a.png")?
+        save_png(png, flat(8, 8, BLUE))?
+        r.register_image("big", 8192, 8193, Vec.filled<u8>(8192 * 8193 * 4, 0))
+        assert r.image_bytes() > IMAGE_BUDGET
+        let pictures = raster.DrawList { cmds: [.DrawImage { x: 0.0, y: 0.0, w: 8.0, h: 8.0, radius: 0.0, object_fit: 0, opacity: 1.0, path: png.clone() }] }
+        load_media(mut r, mut reels, mut pictures)?
+        assert r.has_image(png) && !r.has_image("big") && r.image_bytes() == 256
+    }
+}

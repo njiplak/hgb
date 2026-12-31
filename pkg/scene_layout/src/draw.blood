@@ -1,6 +1,6 @@
 namespace scene_layout
 
-/// Draw commands in painter's order (docs/CONTRACT.md section 3).
+/// Draw commands in painter's order (docs/CONTRACT.md section 3). The last four came with v0.2.
 pub enum DrawCmd {
     PushLayer { opacity: f32, has_transform: bool, cx: f32, cy: f32, m00: f32, m01: f32, m10: f32, m11: f32, tx: f32, ty: f32 },
     PopLayer,
@@ -9,6 +9,17 @@ pub enum DrawCmd {
     FillLinearGradient { x: f32, y: f32, w: f32, h: f32, radius: f32, angle_deg: f32, stops: Vec<GradStop> },
     StrokeRect { x: f32, y: f32, w: f32, h: f32, radius: f32, border_width: f32, color: u32 },
     TextRun { x: f32, y_baseline: f32, font_size: f32, font_weight: u16, color: u32, text: str },
+    /// Text in a custom family (`font_family > 0`) or in italics (`font_style == 1`).
+    TextRunStyled { x: f32, y_baseline: f32, font_size: f32, font_family: u8, font_style: u8, font_weight: u16, color: u32, text: str },
+    /// An image in a box that clips it, with corners of `radius`. `object_fit`: 0 = fill, 1 = contain,
+    /// 2 = cover, 3 = none; centred.
+    DrawImage { x: f32, y: f32, w: f32, h: f32, radius: f32, object_fit: u8, opacity: f32, path: str },
+    /// The same for the frame of a video at `time_sec`.
+    DrawVideo { x: f32, y: f32, w: f32, h: f32, radius: f32, object_fit: u8, opacity: f32, time_sec: f64, path: str },
+    /// A `DLR1` draw list whose rectangle `view_*` maps onto the box. Layout has already moved the list
+    /// to canvas pixels, so both rectangles are the same and its commands can be painted as they are.
+    /// Only a list that layout can't read is passed on in its own units. The list clips itself.
+    SvgEmbed { x: f32, y: f32, w: f32, h: f32, view_x: f32, view_y: f32, view_w: f32, view_h: f32, dlr_bytes: Vec<u8> },
 }
 
 pub struct DrawList { pub cmds: Vec<DrawCmd> }
@@ -50,7 +61,7 @@ priv fn is_lifted(n: SceneNode) -> bool {
 priv fn paint_layer(mut out: Vec<DrawCmd>, st: LayoutState, s: Scene, at: Lifted) {
     let node = s.node(at.node)
     if node.opacity <= 0.0 { return }
-    let layered = node.opacity < 1.0
+    let layered = node.opacity < 1.0 && !fades_alone(node)
     let t = Transform2D { m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, tx: 0.0, ty: 0.0 }
     let has_transform = false
     if node.transform is .Some(own) {
@@ -80,6 +91,12 @@ priv fn paint_layer(mut out: Vec<DrawCmd>, st: LayoutState, s: Scene, at: Lifted
     if layered { out.push(DrawCmd.PopLayer) }
 }
 
+/// An image or video without a background, border or transform fades by itself, without a layer.
+priv fn fades_alone(n: SceneNode) -> bool {
+    (n.kind == NodeKind.Image || n.kind == NodeKind.Video) && n.transform.is_none() && n.shadow.is_none()
+        && n.bg_color & 0xFF == 0 && n.grad_stops.is_empty() && n.border_width <= 0.0
+}
+
 /// Paints a node and its in-flow contents; lifted descendants go to `lifted`.
 priv fn paint_whole(mut out: Vec<DrawCmd>, mut lifted: Vec<Lifted>, st: LayoutState, s: Scene, at: Lifted) {
     paint_box(mut out, st, s, at)
@@ -105,6 +122,10 @@ priv fn paint_blocks(mut out: Vec<DrawCmd>, st: LayoutState, s: Scene, at: Lifte
 
 priv fn paint_content(mut out: Vec<DrawCmd>, mut lifted: Vec<Lifted>, st: LayoutState, s: Scene, at: Lifted) {
     let node = s.node(at.node)
+    if is_replaced(node) {
+        paint_replaced(mut out, node, st.rects[at.node], at)
+        return
+    }
     for item in st.inline[at.node] {
         if !item.atomic {
             paint_text(mut out, s.node(item.node), at, item)
@@ -115,7 +136,7 @@ priv fn paint_content(mut out: Vec<DrawCmd>, mut lifted: Vec<Lifted>, st: Layout
     for c in s.children(at.node) {
         let child = s.node(c)
         if child.display == Display.None { continue }
-        if child.kind == NodeKind.Box && is_lifted(child) {
+        if child.kind != NodeKind.Text && is_lifted(child) {
             lifted.push(child_at(st, at, c))
         } else if node.display == Display.Flex {
             paint_whole(mut out, mut lifted, st, s, child_at(st, at, c))
@@ -127,6 +148,19 @@ priv fn paint_content(mut out: Vec<DrawCmd>, mut lifted: Vec<Lifted>, st: Layout
 
 priv fn paint_text(mut out: Vec<DrawCmd>, n: SceneNode, at: Lifted, item: InlineItem) {
     if n.text_color & 0xFF == 0 || item.text.is_empty() { return }
+    if n.font_family != 0 || n.font_style != 0 {
+        out.push(DrawCmd.TextRunStyled {
+            x: (at.x + item.x).to_f32(),
+            y_baseline: (at.y + item.y_baseline).to_f32(),
+            font_size: n.font_size,
+            font_family: n.font_family,
+            font_style: n.font_style,
+            font_weight: n.font_weight,
+            color: n.text_color,
+            text: item.text.clone(),
+        })
+        return
+    }
     out.push(DrawCmd.TextRun {
         x: (at.x + item.x).to_f32(),
         y_baseline: (at.y + item.y_baseline).to_f32(),
@@ -164,5 +198,49 @@ priv fn paint_box(mut out: Vec<DrawCmd>, st: LayoutState, s: Scene, at: Lifted) 
         out.push(DrawCmd.StrokeRect {
             x, y, w, h, radius, border_width: node.border_width, color: node.border_color,
         })
+    }
+}
+
+/// The picture of an image, video or drawing, in the content box.
+priv fn paint_replaced(mut out: Vec<DrawCmd>, n: SceneNode, r: NodeRect, at: Lifted) {
+    let border = n.border_width
+    let x = at.x.to_f32() + border + n.pad_left
+    let y = at.y.to_f32() + border + n.pad_top
+    let w = r.w.to_f32() - 2.0 * border - n.pad_left - n.pad_right
+    let h = r.h.to_f32() - 2.0 * border - n.pad_top - n.pad_bottom
+    if !(w > 0.0 && h > 0.0) { return }
+    // The inner edge of the border and padding is as much less round.
+    let outer = std.f32.min(n.border_radius, std.f32.min(r.w.to_f32(), r.h.to_f32()) * 0.5)
+    let inset = border + std.f32.max(std.f32.max(n.pad_top, n.pad_bottom), std.f32.max(n.pad_left, n.pad_right))
+    let radius = std.f32.max(outer - inset, 0.0)
+    let opacity: f32 = if fades_alone(n) { n.opacity } else { 1.0 }
+    match n.kind {
+        NodeKind.Image => out.push(DrawCmd.DrawImage {
+            x, y, w, h, radius, object_fit: n.object_fit, opacity, path: n.src.clone(),
+        }),
+        NodeKind.Video => out.push(DrawCmd.DrawVideo {
+            x, y, w, h, radius, object_fit: n.object_fit, opacity, time_sec: n.time_sec, path: n.src.clone(),
+        }),
+        NodeKind.Svg => {
+            let map = ViewMap { scale: 1.0, x, y }
+            if n.view_w > 0.0 && n.view_h > 0.0 {
+                // `preserveAspectRatio` is `xMidYMid meet`.
+                let scale = std.f32.min(w / n.view_w, h / n.view_h)
+                map = ViewMap {
+                    scale,
+                    x: x + (w - n.view_w * scale) * 0.5 - n.view_x * scale,
+                    y: y + (h - n.view_h * scale) * 0.5 - n.view_y * scale,
+                }
+            }
+            if place_drawing(n.dlr_bytes, map, Viewport { x, y, w, h }, radius) is .Some(placed) {
+                out.push(DrawCmd.SvgEmbed { x, y, w, h, view_x: x, view_y: y, view_w: w, view_h: h, dlr_bytes: placed.clone() })
+            } else {
+                out.push(DrawCmd.SvgEmbed {
+                    x, y, w, h, view_x: (x - map.x) / map.scale, view_y: (y - map.y) / map.scale, view_w: w / map.scale,
+                    view_h: h / map.scale, dlr_bytes: n.dlr_bytes.clone(),
+                })
+            }
+        },
+        NodeKind.Box | NodeKind.Text => {},
     }
 }

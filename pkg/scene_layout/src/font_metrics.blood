@@ -8,6 +8,7 @@ pub struct FontFace {
     pub units_per_em: i64,
     pub ascender: i64,
     pub descender: i64,
+    pub line_gap: i64,
     priv glyph_count: u64,
     priv metric_count: u64,
     priv hmtx: u64,
@@ -15,6 +16,8 @@ pub struct FontFace {
     priv cmap_format: u16,
     priv pairs: Vec<PairTable>,
     priv kern: u64,
+    /// Advances by glyph when a variable font isn't at its default weight; otherwise empty.
+    priv varied: Vec<i32>,
     priv ascii_glyph: Vec<u16>,
     priv ascii_kern: Vec<i16>,
 }
@@ -41,7 +44,11 @@ priv fn find_table(d: [u8], tag: [u8]) -> u64 {
     0
 }
 
-pub fn FontFace.from_bytes(bytes: [u8]) -> FontFace fails { LayoutError } {
+pub fn FontFace.from_bytes(bytes: [u8]) -> FontFace fails { LayoutError } { FontFace.at_weight(bytes, 0)? }
+
+/// Like `from_bytes`, with the `wght` axis of a variable font set to `weight` (0 = its default).
+/// Kerning and an optical size axis stay at their defaults.
+pub fn FontFace.at_weight(bytes: [u8], weight: u16) -> FontFace fails { LayoutError } {
     let head = find_table(bytes, b"head")
     let hhea = find_table(bytes, b"hhea")
     let maxp = find_table(bytes, b"maxp")
@@ -73,6 +80,7 @@ pub fn FontFace.from_bytes(bytes: [u8]) -> FontFace fails { LayoutError } {
         units_per_em,
         ascender: i16_at(bytes, hhea + 4),
         descender: i16_at(bytes, hhea + 6),
+        line_gap: std.num.max(i16_at(bytes, hhea + 8), 0),
         glyph_count: u16_at(bytes, maxp + 4),
         metric_count,
         hmtx,
@@ -80,6 +88,7 @@ pub fn FontFace.from_bytes(bytes: [u8]) -> FontFace fails { LayoutError } {
         cmap_format,
         kern: if pairs.is_empty() { find_table(bytes, b"kern") } else { 0 },
         pairs,
+        varied: varied_advances(bytes, weight),
         ascii_glyph: [],
         ascii_kern: [],
     }
@@ -142,6 +151,7 @@ pub fn FontFace.glyph(f: FontFace, c: u32) -> u16 {
 
 /// Advance width in font units.
 pub fn FontFace.advance(f: FontFace, glyph: u16) -> i64 {
+    if glyph.to_u64() < f.varied.len() { return f.varied[glyph.to_u64()].to_i64() }
     let g = std.num.min(glyph.to_u64(), f.metric_count - 1)
     u16_at(f.data.view_of(), f.hmtx + g * 4).to_i64()
 }
@@ -332,11 +342,17 @@ pub fn FontFace.descent_px(f: FontFace, font_size: f64) -> f64 {
     -f.descender.to_f64() * font_size / f.units_per_em.to_f64()
 }
 
-/// The three Inter faces a scene can use.
+/// Which face text uses.
+@derive(Copy, Eq) struct FaceKey { family: u8 = 0, weight: u16 = 400, italic: bool = false }
+
+priv struct CustomFace { key: FaceKey, face: FontFace }
+
+/// The three Inter faces of family 0, and any custom faces.
 pub struct FontSet {
     pub regular: FontFace,
     pub semibold: FontFace,
     pub extrabold: FontFace,
+    priv custom: Vec<CustomFace>,
 }
 
 pub fn FontSet.from_bytes(reg: [u8], semi: [u8], bold: [u8]) -> FontSet fails { LayoutError } {
@@ -344,7 +360,21 @@ pub fn FontSet.from_bytes(reg: [u8], semi: [u8], bold: [u8]) -> FontSet fails { 
         regular: FontFace.from_bytes(reg)?,
         semibold: FontFace.from_bytes(semi)?,
         extrabold: FontFace.from_bytes(bold)?,
+        custom: [],
     }
+}
+
+/// Registers a TTF for `(family_id, weight, italic)`, replacing an earlier one. A variable font is
+/// set to `weight`. Upright text of family 0 always uses the faces from `FontSet.from_bytes`.
+pub fn FontSet.add_face(mut s: FontSet, family_id: u8, weight: u16, italic: bool, ttf_bytes: [u8]) fails { LayoutError } {
+    let added = CustomFace { key: FaceKey { family: family_id, weight, italic }, face: FontFace.at_weight(ttf_bytes, weight)? }
+    for i in 0..s.custom.len() {
+        if s.custom[i].key == added.key {
+            s.custom[i] = move added
+            return
+        }
+    }
+    s.custom.push(move added)
 }
 
 /// `<500` regular, `500..=699` semibold, `>=700` extrabold.
@@ -352,18 +382,60 @@ pub fn FontSet.face(s: FontSet, font_weight: u16) -> view FontFace {
     if font_weight < 500 { s.regular } else if font_weight < 700 { s.semibold } else { s.extrabold }
 }
 
+/// The face for a family, weight and style: the closest weight of that style (the heavier of two as
+/// close), else of the family's other style, else Inter. `raster.FontAtlas.find_face` does the same.
+pub fn FontSet.face_ex(s: FontSet, family_id: u8, weight: u16, italic: bool) -> view FontFace {
+    s.lookup(FaceKey { family: family_id, weight, italic })
+}
+
+fn FontSet.lookup(s: FontSet, key: FaceKey) -> view FontFace {
+    if key.family == 0 && !key.italic { return s.face(key.weight) }
+    if s.closest(key) is .Some(i) { return s.custom[i].face }
+    if key.family != 0 { if s.closest(FaceKey { italic: !key.italic, ..key }) is .Some(i) { return s.custom[i].face } }
+    s.face(key.weight)
+}
+
+priv fn FontSet.closest(s: FontSet, key: FaceKey) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_weight: u16 = 0
+    let best_distance: u16 = 0
+    for i in 0..s.custom.len() {
+        let k = s.custom[i].key
+        if k.family != key.family || k.italic != key.italic { continue }
+        let distance = std.num.max(k.weight, key.weight) - std.num.min(k.weight, key.weight)
+        if best.is_none() || distance < best_distance || (distance == best_distance && k.weight > best_weight) {
+            best = .Some(i)
+            best_weight = k.weight
+            best_distance = distance
+        }
+    }
+    best
+}
+
+fn face_of(n: SceneNode) -> FaceKey {
+    FaceKey { family: n.font_family, weight: n.font_weight, italic: n.font_style == 1 }
+}
+
 /// Width in px of `text` on one line, after CSS whitespace collapsing.
 pub fn FontSet.measure(s: FontSet, text: str, font_size: f32, font_weight: u16) -> f32 {
+    s.measure_ex(text, font_size, 0, font_weight, false)
+}
+/// `measure` for any registered face.
+pub fn FontSet.measure_ex(s: FontSet, text: str, font_size: f32, family_id: u8, weight: u16, italic: bool) -> f32 {
     let run = InlineRun.new()
-    run.push_text(s, 0, text, font_size, font_weight)
+    run.push_text(s, 0, text, font_size, FaceKey { family: family_id, weight, italic })
     run.max_content(s).to_f32()
 }
 
 /// Greedily wraps `text` to `max_width` px, giving each line's collapsed text.
 /// A word wider than `max_width` keeps its own line and overflows.
 pub fn FontSet.wrap(s: FontSet, text: str, font_size: f32, font_weight: u16, max_width: f32) -> Vec<str> {
+    s.wrap_ex(text, font_size, 0, font_weight, false, max_width)
+}
+/// `wrap` for any registered face.
+pub fn FontSet.wrap_ex(s: FontSet, text: str, font_size: f32, family_id: u8, weight: u16, italic: bool, max_width: f32) -> Vec<str> {
     let run = InlineRun.new()
-    run.push_text(s, 0, text, font_size, font_weight)
+    run.push_text(s, 0, text, font_size, FaceKey { family: family_id, weight, italic })
     let out: Vec<str> = []
     for line in run.break_lines(s, max_width.to_f64()) {
         out.push(run.text(run.segs[line.from].start, run.segs[line.to - 1].end))
@@ -373,7 +445,11 @@ pub fn FontSet.wrap(s: FontSet, text: str, font_size: f32, font_weight: u16, max
 
 /// Baseline of a line box starting at `line_y`. A negative `line_height` means `normal`.
 pub fn FontSet.baseline(s: FontSet, line_y: f32, font_size: f32, line_height: f32, font_weight: u16) -> f32 {
-    let f = s.face(font_weight)
+    s.baseline_ex(line_y, font_size, line_height, 0, font_weight, false)
+}
+/// `baseline` for any registered face.
+pub fn FontSet.baseline_ex(s: FontSet, line_y: f32, font_size: f32, line_height: f32, family_id: u8, weight: u16, italic: bool) -> f32 {
+    let f = s.face_ex(family_id, weight, italic)
     let size = font_size.to_f64()
     (line_y.to_f64() + line_ascent(f, size, line_height_px(f, size, line_height))).to_f32()
 }
@@ -386,11 +462,14 @@ fn line_ascent(f: FontFace, font_size: f64, line_height_px: f64) -> f64 {
     std.f64.floor(half_leading) + ascent
 }
 
-/// Height of a line box; `normal` is the rounded ascent plus descent (Inter has no line gap).
+/// Height of a line box; `normal` is the rounded ascent, descent and line gap (Inter has none).
 /// Like Chrome, multiplies in single precision: 30 px at 1.4 is then exactly 42. In double
 /// precision it is just below, and rounding the half leading down would lift the text by 1 px.
 fn line_height_px(f: FontFace, font_size: f64, line_height: f32) -> f64 {
-    if line_height < 0.0 { return whole(f.ascent_px(font_size)) + whole(f.descent_px(font_size)) }
+    if line_height < 0.0 {
+        let gap = f.line_gap.to_f64() * font_size / f.units_per_em.to_f64()
+        return whole(f.ascent_px(font_size)) + whole(f.descent_px(font_size)) + whole(gap)
+    }
     (font_size.to_f32() * line_height).to_f64()
 }
 

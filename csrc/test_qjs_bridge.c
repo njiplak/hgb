@@ -3,9 +3,11 @@
 // values derived from the composition sources.
 //
 //   bun js/bundle.mjs examples/src/index.ts /tmp/examples.bundle.js
+//   bun js/bundle.mjs js/fixtures/media/index.tsx /tmp/media.bundle.js
 //   clang -O2 -Wall -Wextra csrc/qjs_bridge.c csrc/test_qjs_bridge.c \
-//     vendor/quickjs/{quickjs,libregexp,libunicode,dtoa}.c -o /tmp/test_qjs_bridge
-//   /tmp/test_qjs_bridge [bundle.js]
+//     vendor/quickjs/{quickjs,libregexp,libunicode,dtoa}.c -o /tmp/test_qjs_bridge \
+//     -framework ImageIO -framework CoreFoundation
+//   /tmp/test_qjs_bridge [examples.bundle.js [media.bundle.js]]
 
 #include "qjs_bridge.h"
 
@@ -70,7 +72,8 @@ typedef struct {
     bool text, has_shadow, has_transform;
     float angle, stop_pos[8], shadow[4], m[6];
     uint32_t stop_color[8], shadow_color, text_len;
-    const char *str;
+    const char *str; // text, or the path of an image or video
+    const uint8_t *media; // payload of an image, video or drawing
 } Node;
 typedef struct {
     uint32_t w, h, count;
@@ -106,7 +109,7 @@ static void parse(const uint8_t *data, size_t len, Scene *s) {
         CHECK(len - o >= 132, "node %u truncated", i);
         const uint8_t *p = n->p = data + o;
         o += 132;
-        static const uint8_t max[8] = {1, 1, 3, 1, 1, 3, 3, 1};
+        static const uint8_t max[8] = {4, 1, 3, 1, 1, 3, 3, 1};
         for (int k = 0; k < 8; k++) CHECK(p[k] <= max[k], "node %u: enum byte %d = %d", i, k, p[k]);
         for (int k = 12; k < 15; k++) CHECK(p[k] <= 2, "node %u: unit byte %d", i, k);
         n->text = p[0] == 1;
@@ -116,7 +119,7 @@ static void parse(const uint8_t *data, size_t len, Scene *s) {
         else {
             int a = (int)i - 1;
             while (a >= 0 && a != n->parent) a = s->nodes[a].parent;
-            CHECK(a >= 0 && !s->nodes[a].text, "node %u: parent %d breaks preorder", i, n->parent);
+            CHECK(a >= 0 && s->nodes[a].p[0] == 0, "node %u: parent %d breaks preorder", i, n->parent);
         }
         for (int k = 16; k < 132; k += 4) {
             if (k != 96 && k != 104 && k != 116 && k != 124) {
@@ -125,7 +128,7 @@ static void parse(const uint8_t *data, size_t len, Scene *s) {
             }
         }
         CHECK(at(n, OPACITY) >= 0 && at(n, OPACITY) <= 1, "node %u: opacity", i);
-        CHECK(u16(p + 126) == 0 && (p[15] & 0x0C) == 0, "node %u: reserved bits", i);
+        CHECK(p[127] <= 1 && (p[15] & 0x0C) == 0, "node %u: font style or reserved bits", i);
         n->has_shadow = p[15] & 1;
         n->has_transform = p[15] & 2;
         n->stops = p[15] >> 4;
@@ -156,6 +159,17 @@ static void parse(const uint8_t *data, size_t len, Scene *s) {
             n->text_len = u32(p);
             n->str = (const char *)p + 4;
             CHECK(n->text_len > 0 && len - o >= n->text_len, "node %u: text truncated", i);
+            o += n->text_len;
+        }
+        if (n->p[0] >= 2) {
+            static const size_t fixed[3] = {1, 14, 16};
+            const size_t head = fixed[n->p[0] - 2];
+            n->media = data + o;
+            CHECK(len - o >= head + 4, "node %u: media truncated", i);
+            n->text_len = u32(n->media + head);
+            n->str = (const char *)n->media + head + 4;
+            o += head + 4;
+            CHECK(len - o >= n->text_len, "node %u: media truncated", i);
             o += n->text_len;
         }
     }
@@ -327,6 +341,9 @@ typedef struct {
     size_t len;
 } Frame;
 
+// Update this when examples/src/03-hgb-launch changes.
+#define HGB_LAUNCH_HASH 0xfb0645ec4c1ff7b2u
+
 static Frame hello[150], slides[300];
 static const uint8_t *bundle;
 static size_t bundle_len;
@@ -437,6 +454,357 @@ static void test_encoding(uint8_t *out) {
     qjs_free(h);
 }
 
+// ---- Media, drawings and fonts ---------------------------------------------
+
+#define CLIP "/tmp/test_qjs_bridge_clip.mp4"
+#define SILENT "/tmp/test_qjs_bridge_silent.mp4"
+#define TONE "/tmp/test_qjs_bridge_tone.wav"
+static const char FILES[] = "{\"clip\":\"" CLIP "\",\"silent\":\"" SILENT "\",\"tone\":\"" TONE "\"}";
+
+typedef struct {
+    uint8_t data[1024];
+    size_t len;
+} Bytes;
+
+static size_t open_box(Bytes *b, const char *type) {
+    memcpy(b->data + b->len + 4, type, 4);
+    b->len += 8;
+    return b->len - 8;
+}
+static void close_box(Bytes *b, size_t start) {
+    const uint32_t size = (uint32_t)(b->len - start);
+    for (int i = 0; i < 4; i++) b->data[start + (size_t)i] = (uint8_t)(size >> (24 - 8 * i));
+}
+static void put_be32(Bytes *b, size_t at, uint32_t v) {
+    for (int i = 0; i < 4; i++) b->data[at + (size_t)i] = (uint8_t)(v >> (24 - 8 * i));
+}
+static void put_track(Bytes *b, const char *kind) {
+    size_t trak = open_box(b, "trak"), tkhd = open_box(b, "tkhd");
+    if (kind[0] == 'v') {
+        put_be32(b, b->len + 76, 320 << 16);
+        put_be32(b, b->len + 80, 240 << 16);
+    }
+    b->len += 84;
+    close_box(b, tkhd);
+    size_t mdia = open_box(b, "mdia"), hdlr = open_box(b, "hdlr");
+    memcpy(b->data + b->len + 8, kind, 4);
+    b->len += 25;
+    close_box(b, hdlr);
+    close_box(b, mdia);
+    close_box(b, trak);
+}
+
+static void write_file(const char *path, const void *data, size_t len) {
+    FILE *file = fopen(path, "wb");
+    CHECK(file && fwrite(data, 1, len, file) == len && fclose(file) == 0, "cannot write %s", path);
+}
+
+// Only what a header probe reads: no samples.
+static void write_mp4(const char *path, bool sound) {
+    Bytes b = {0};
+    size_t box = open_box(&b, "ftyp");
+    memcpy(b.data + b.len, "isom", 4);
+    b.len += 8;
+    close_box(&b, box);
+    box = open_box(&b, "mdat");
+    b.len += 5;
+    close_box(&b, box);
+    box = open_box(&b, "moov");
+    size_t mvhd = open_box(&b, "mvhd");
+    put_be32(&b, b.len + 12, 600);
+    put_be32(&b, b.len + 16, 1200); // 2 s
+    b.len += 100;
+    close_box(&b, mvhd);
+    if (sound) put_track(&b, "soun");
+    put_track(&b, "vide");
+    close_box(&b, box);
+    write_file(path, b.data, b.len);
+}
+
+static void write_wav(const char *path) {
+    static uint8_t b[44 + 8000]; // 0.5 s of 8 kHz mono, 16 bit
+    memcpy(b, "RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\1\0\1\0\x40\x1f\0\0\x80\x3e\0\0\2\0\x10\0data\x40\x1f\0\0", 44);
+    write_file(path, b, sizeof b);
+}
+
+static bool path_is(const Node *n, const char *path) {
+    return n->text_len == strlen(path) && memcmp(n->str, path, n->text_len) == 0;
+}
+static bool path_ends(const Node *n, const char *end) {
+    const size_t len = strlen(end);
+    return n->text_len > len && n->str[0] == '/' && memcmp(n->str + n->text_len - len, end, len) == 0;
+}
+
+static const Node *next_kind(const Scene *s, const Node *after, int kind) {
+    for (const Node *n = after ? after + 1 : s->nodes; n < s->nodes + s->count; n++) {
+        if (n->p[0] == kind) return n;
+    }
+    return NULL;
+}
+
+static void check_pictures(uint64_t h, uint8_t *out) {
+    static Scene s;
+    parse(out, must_render(h, "Pictures", 0, out), &s);
+    const Node *a = next_kind(&s, NULL, 2), *b = next_kind(&s, a, 2), *c = next_kind(&s, b, 2);
+    CHECK(a && b && c && !next_kind(&s, c, 2), "three images");
+    CHECK(a->media[0] == 2 && path_ends(a, "/js/fixtures/media/public/pic.png"), "image: %.*s", (int)a->text_len, a->str);
+    CHECK(a->p[12] == 1 && at(a, WIDTH) == 100 && a->p[13] == 0 && at(a, COL_GAP) == 40 && at(a, ROW_GAP) == 20 &&
+              at(a, RADIUS) == 8 && at(a, OPACITY) == 0.5f,
+          "image with an auto height");
+    CHECK(b->media[0] == 0 && b->text_len == a->text_len && memcmp(a->str, b->str, a->text_len) == 0 &&
+              at(b, WIDTH) == 10 && at(b, HEIGHT) == 30,
+          "imported image with attributes");
+    CHECK(c->media[0] == 3 && path_ends(c, "/public/missing.png"), "an image of known size is not opened");
+
+    static const struct {
+        const char *text;
+        int family, italic, weight;
+    } RUNS[] = {{"before", 0, 0, 400}, {"custom ", 1, 0, 700}, {"slanted", 1, 1, 700}, {"second", 2, 1, 400}, {"built in", 0, 0, 400}};
+    const Node *n = NULL;
+    for (size_t i = 0; i < sizeof RUNS / sizeof *RUNS; i++) {
+        n = next_kind(&s, n, 1);
+        CHECK(n && text_is(n, RUNS[i].text), "text %zu", i);
+        CHECK(n->p[126] == RUNS[i].family && n->p[127] == RUNS[i].italic && u16(n->p + 124) == RUNS[i].weight,
+              "\"%s\": family %d, style %d, weight %d", RUNS[i].text, n->p[126], n->p[127], u16(n->p + 124));
+    }
+}
+
+static double video_time(const Node *n) {
+    double t;
+    memcpy(&t, n->media + 6, 8);
+    return t;
+}
+
+static void check_players(uint64_t h, uint8_t *out) {
+    static Scene s;
+    for (int f = 0; f < 90; f++) {
+        int64_t n = render(h, "Players", FILES, f, out, CAP);
+        CHECK(n > 0, "Players %d: %s", f, last_error(h));
+        parse(out, (size_t)n, &s);
+        const Node *v = next_kind(&s, NULL, 3);
+        if (f >= 10 && f < 40) {
+            CHECK(v && path_is(v, CLIP) && v->media[0] == 2 && v->media[1] == 0 && f32(v->media + 2) == 0.5f, "frame %d: clip", f);
+            near("clip time", f, video_time(v), (15 + f - 10) / 30.0);
+            CHECK(at(v, WIDTH) == 160 && at(v, COL_GAP) == 320 && at(v, ROW_GAP) == 240, "clip size");
+            v = next_kind(&s, v, 3);
+            // Began 5 frames before its parent, and is cut after 20.
+            if (f - 5 < 20) {
+                CHECK(v && path_is(v, SILENT) && v->media[0] == 1, "frame %d: silent clip", f);
+                near("silent time", f, video_time(v), (f - 5) / 30.0);
+                v = next_kind(&s, v, 3);
+            }
+        }
+        CHECK(v && path_is(v, CLIP) && v->media[1] == 1 && !next_kind(&s, v, 3), "frame %d: muted clip", f);
+        near("fast time", f, video_time(v), fmin(2, 2 * f / 30.0)); // stops at the end
+    }
+}
+
+static void check_json(uint64_t h, const char *what, int64_t n, const uint8_t *out, const char *want) {
+    CHECK(n >= 0, "%s: %s", what, last_error(h));
+    CHECK((size_t)n == strlen(want) && memcmp(out, want, (size_t)n) == 0, "%s:\n got %.*s\nwant %s", what, (int)n,
+          (const char *)out, want);
+}
+
+static int64_t clips(uint64_t h, const char *id, const char *props, uint8_t *out, size_t cap) {
+    return qjs_list_audio_clips(h, bytes(id), strlen(id), bytes(props), strlen(props), out, cap);
+}
+
+#define CLIP_JSON(path, start, trim, length, volume) \
+    "{\"path\":\"" path "\",\"timelineStartSec\":" start ",\"sourceTrimStartSec\":" trim ",\"durationSec\":" length \
+    ",\"volume\":" volume
+
+static void check_audio(uint64_t h, uint8_t *out) {
+    static const char players[] =
+        "[" CLIP_JSON(CLIP, "0.333333", "0.5", "1", "0.5") "},"
+        CLIP_JSON(TONE, "0.666667", "0.2", "0.133333", "0.25") "},"
+        CLIP_JSON(TONE, "0.8", "0.333333", "0.266667", "1") "}]";
+    check_json(h, "Players", clips(h, "Players", FILES, out, CAP), out, players);
+    CHECK(clips(h, "Players", FILES, out, 8) == -(int64_t)strlen(players), "needed size");
+    // 40 frames of a loop of 0.5 s; 12 frames of one of 5 frames; half speed; nothing while frozen.
+    check_json(h, "Loops", clips(h, "Loops", FILES, out, CAP), out,
+               "[" CLIP_JSON(TONE, "0", "0", "0.5", "1") "}," CLIP_JSON(CLIP, "0.2", "0.1", "0.166667", "1") "},"
+               CLIP_JSON(CLIP, "0.366667", "0.1", "0.166667", "1") "}," CLIP_JSON(TONE, "0.5", "0", "0.5", "1") "},"
+               CLIP_JSON(CLIP, "0.533333", "0.1", "0.066667", "1") "}," CLIP_JSON(TONE, "1", "0", "0.333333", "1") "},"
+               CLIP_JSON(TONE, "1", "0", "0.333333", "1") ",\"playbackRate\":0.5}]");
+    check_json(h, "Drawing", clips(h, "Drawing", "", out, CAP), out, "[]");
+    expect_error(h, clips(h, "Nope", "", out, CAP), "No composition");
+}
+
+typedef struct {
+    int tag;
+    const uint8_t *p; // after the tag
+} Command;
+
+// Walks a DLR1 list as docs/MOTION_CANVAS_CONTRACT.md section 2 describes it.
+static int parse_dlr(const Node *n, Command *c, int max) {
+    const uint8_t *data = (const uint8_t *)n->str;
+    CHECK(n->text_len >= 20 && memcmp(data, "DLR1\1\0\0\0", 8) == 0 && u32(data + 8) > 0 && u32(data + 12) > 0, "DLR1 header");
+    const uint32_t count = u32(data + 16);
+    CHECK(count <= (uint32_t)max, "%u commands", count);
+    size_t o = 20;
+    int depth = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        CHECK(o < n->text_len, "command %u truncated", i);
+        c[i].tag = data[o++];
+        const uint8_t *p = c[i].p = data + o;
+        size_t size = 0;
+        switch (c[i].tag) {
+        case 1: size = 37, depth++; break;
+        case 2: depth--; break;
+        case 4: size = 24; break;
+        case 9: size = 45; break;
+        case 10: size = 51 + 4u * p[50]; break;
+        case 11: size = 40 + 4u * p[3] + 8u * u32(p + 36); break;
+        case 12: size = 20, depth++; break;
+        case 13: depth--; break;
+        default: FAIL("command %u has tag %d", i, c[i].tag);
+        }
+        CHECK(depth >= 0 && n->text_len - o >= size, "command %u truncated or unbalanced", i);
+        o += size;
+    }
+    CHECK(o == n->text_len && depth == 0, "DLR1 length or balance");
+    return (int)count;
+}
+
+static void check_floats(const char *what, const uint8_t *p, int count, const double *want) {
+    for (int i = 0; i < count; i++) near(what, i, f32(p + 4 * i), want[i]);
+}
+#define FLOATS(what, p, ...) \
+    check_floats(what, p, (int)(sizeof((double[]){__VA_ARGS__}) / sizeof(double)), (const double[]){__VA_ARGS__})
+
+static void check_drawing(uint64_t h, uint8_t *out) {
+    static Scene s;
+    parse(out, must_render(h, "Drawing", 0, out), &s);
+    const Node *icon = next_kind(&s, NULL, 4), *shapes = next_kind(&s, icon, 4);
+    CHECK(icon && shapes && !next_kind(&s, shapes, 4), "two drawings");
+    Command c[32];
+
+    FLOATS("view box", icon->media, 0, 0, 24, 24);
+    CHECK(at(icon, WIDTH) == 48 && icon->p[13] == 0 && at(icon, COL_GAP) == at(icon, ROW_GAP), "icon size");
+    CHECK(parse_dlr(icon, c, 32) == 8, "icon commands");
+    static const int icon_tags[] = {12, 11, 10, 1, 4, 11, 2, 13};
+    for (int i = 0; i < 8; i++) CHECK(c[i].tag == icon_tags[i], "icon command %d is %d", i, c[i].tag);
+    FLOATS("clip", c[0].p, 0, 0, 24, 24, 0);
+    // Both squares in one outline, joined by a bridge that encloses nothing.
+    const uint8_t *p = c[1].p;
+    CHECK(p[0] == 1 && u32(p + 4) == 0xff0000ff && u32(p + 8) == 0 && u32(p + 36) == 12, "compound path");
+    FLOATS("compound", p + 40, 2, 2, 22, 2, 22, 22, 2, 22, 2, 2, 2, 2, 6, 6, 6, 18, 18, 18, 18, 6, 6, 6, 2, 2);
+    FLOATS("circle", c[2].p, 12, 12, 3, 3, 0, 360);
+    CHECK(f32(c[2].p + 26) == 2 && u32(c[2].p + 30) == 0x112233ff, "circle stroke in currentColor");
+    CHECK(f32(c[3].p) == 0.5f && c[3].p[4] == 0, "group opacity");
+    FLOATS("rect in a group", c[4].p, 12, 24, 6, 8, 0);
+    CHECK(u32(c[4].p + 20) == 0x0000ffff, "rect color");
+    p = c[5].p;
+    CHECK(p[0] == 0 && p[1] == 1 && p[3] == 6 && f32(p + 12) == 4, "line flags and scaled width");
+    FLOATS("dashes and line", p + 40, 2, 4, 6, 2, 4, 6, 10, 20, 12, 22);
+
+    FLOATS("no view box", shapes->media, 0, 0, 0, 0);
+    CHECK(parse_dlr(shapes, c, 32) == 9, "shape commands");
+    static const int shape_tags[] = {4, 11, 1, 11, 2, 11, 1, 11, 2};
+    for (int i = 0; i < 9; i++) CHECK(c[i].tag == shape_tags[i], "shape command %d is %d", i, c[i].tag);
+    FLOATS("percentages", c[0].p, 0, 0, 100, 25, 5);
+    CHECK(u32(c[0].p + 20) == 0x00000080, "opacity goes into a lone color");
+    FLOATS("turned ellipse", c[1].p + 40, 50, 35);
+    CHECK(f32(c[2].p) == 0.5f && c[2].p[4] == 0, "fill and stroke fade as one");
+    CHECK(c[3].p[0] == 1 && u32(c[3].p + 4) == 0xff && u32(c[3].p + 8) == 0x00ff00ff && u32(c[3].p + 36) == 3, "polygon");
+    // 20 long, offset 5: the dash ends after 15, and the gap lasts to the end.
+    CHECK(c[5].p[0] == 0 && c[5].p[3] == 0 && u32(c[5].p + 36) == 3, "offset dash");
+    FLOATS("offset dash", c[5].p + 40, 0, 0, 10, 0, 10, 5);
+    CHECK(c[6].p[4] == 1, "a distorted stroke is transformed by a layer");
+    FLOATS("distortion", c[6].p + 5, 0, 0, 0.5, 0, 0, 1, 0, 0);
+    CHECK(f32(c[7].p + 12) == 2, "stroke at the size of the longer axis");
+    const uint32_t points = u32(c[7].p + 36);
+    CHECK(points > 20 && points < 400, "%u points in the curves", points);
+    FLOATS("start of the curves", c[7].p + 40, 0, 0);
+    FLOATS("end of the curves", c[7].p + 40 + 8 * (points - 1), 72, 0);
+    double top = 0;
+    for (uint32_t i = 0; i < points; i++) top = fmin(top, f32(c[7].p + 44 + 8 * i));
+    CHECK(top > -10.01 && top < -9.9, "arc is %g high", top);
+}
+
+static void check_fonts(uint64_t h, uint8_t *out) {
+    int64_t n = qjs_list_fonts(h, out, CAP);
+    CHECK(n > 0, "fonts: %s", last_error(h));
+    out[n] = 0;
+    // Paths depend on where the repository is.
+    static const char *const FACES[] = {
+        "{\"familyId\":1,\"family\":\"My Font\",\"weight\":400,\"italic\":false,\"path\":\"/", "/public/fonts/My-Regular.ttf\"}",
+        "{\"familyId\":1,\"family\":\"My Font\",\"weight\":700,\"italic\":true,\"path\":\"/", "/public/fonts/My-Italic.ttf\"}",
+        "{\"familyId\":2,\"family\":\"Other\",\"weight\":400,\"italic\":false,", "/public/fonts/Other[wght].ttf\"}",
+        "{\"familyId\":2,\"family\":\"Other\",\"weight\":500,", "{\"familyId\":2,\"family\":\"Other\",\"weight\":600,",
+    };
+    const char *text = (const char *)out;
+    for (size_t i = 0; i < sizeof FACES / sizeof *FACES; i++) {
+        text = strstr(text, FACES[i]);
+        CHECK(text, "fonts: no %s in %s", FACES[i], (const char *)out);
+        text += strlen(FACES[i]);
+    }
+    CHECK(!strstr((const char *)out, "Baseline") && !strstr(text, "familyId"), "fonts: %s", (const char *)out);
+    CHECK(qjs_list_fonts(h, out, 3) == -n && strstr(last_error(h), "too small"), "fonts: needed size");
+}
+
+static void test_media(const char *path, uint8_t *out) {
+    FILE *file = fopen(path, "rb");
+    CHECK(file, "cannot open %s", path);
+    uint8_t *code = malloc(4 << 20);
+    const size_t len = fread(code, 1, 4 << 20, file);
+    fclose(file);
+    write_mp4(CLIP, true);
+    write_mp4(SILENT, false);
+    write_wav(TONE);
+
+    uint64_t h = qjs_new();
+    expect_error(h, qjs_list_fonts(h, out, CAP), "No bundle is loaded");
+    CHECK(qjs_list_fonts(0, out, CAP) == -1 && clips(0, "x", "", out, CAP) == -1, "null handle");
+    CHECK(qjs_load_bundle(h, code, len) == 0, "media bundle: %s", last_error(h));
+    check_fonts(h, out);
+    puts("ok   loadFont(): faces, family ids, weight ranges");
+    check_pictures(h, out);
+    puts("ok   images: static files, imports, natural sizes; text in custom fonts");
+    check_players(h, out);
+    puts("ok   videos: trims, rates, sequences, volume");
+    check_audio(h, out);
+    check_fonts(h, out);
+    puts("ok   audio clips: sequences, trims, volume changes, loops, rates");
+    check_drawing(h, out);
+    puts("ok   inline SVG: shapes, curves, groups, dashes, holes");
+    static const char *const CASES[][2] = {
+        {"remote", "only local files are supported"}, {"missing", "cannot read the size of /nowhere/a.png"},
+        {"text", "Unsupported element <text> inside <svg>"}, {"gradient", "Gradients and patterns are not supported"},
+        {"path", "Bad SVG path data"}, {"font", "top level of a module"},
+    };
+    for (size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
+        char props[64];
+        snprintf(props, sizeof props, "{\"kind\":\"%s\"}", CASES[i][0]);
+        expect_error(h, render(h, "Case", props, 0, out, CAP), CASES[i][1]);
+    }
+    check_drawing(h, out); // an error inside <svg> leaves nothing behind
+    puts("ok   media errors");
+
+    // Damaged headers: any answer will do, but no crash.
+    Bytes b;
+    file = fopen(CLIP, "rb");
+    CHECK(file, "cannot reopen " CLIP);
+    b.len = fread(b.data, 1, sizeof b.data, file);
+    fclose(file);
+    for (size_t i = 0; i < b.len; i++) {
+        const uint8_t was = b.data[i];
+        b.data[i] = 0xff;
+        write_file(CLIP, b.data, i % 2 ? b.len : i);
+        b.data[i] = was;
+        uint64_t fresh = qjs_new(); // sizes are remembered by path
+        CHECK(qjs_load_bundle(fresh, code, len) == 0, "%s", last_error(fresh));
+        render(fresh, "Players", FILES, 12, out, CAP);
+        qjs_free(fresh);
+    }
+    puts("ok   damaged MP4 headers");
+    qjs_free(h);
+    free(code);
+    remove(CLIP);
+    remove(SILENT);
+    remove(TONE);
+}
+
 static double time_frames(uint64_t h, const char *id, int count, uint8_t *out) {
     double start = now_ms();
     for (int f = 0; f < count; f++) must_render(h, id, f, out);
@@ -467,7 +835,7 @@ int main(int argc, char **argv) {
 #define COMP(id, frames) \
     "{\"id\":\"" id "\",\"width\":1920,\"height\":1080,\"fps\":30,\"durationInFrames\":" #frames "}"
     const char *want =
-        "[" COMP("HelloMotion", 150) "," COMP("SlidesCaptions", 300) "," COMP("SlidesCaptionsLong", 5400) "]";
+        "[" COMP("HelloMotion", 150) "," COMP("SlidesCaptions", 300) "," COMP("SlidesCaptionsLong", 5400) "," COMP("HgbLaunch", 1800) "]";
     CHECK((size_t)n == strlen(want) && memcmp(out, want, (size_t)n) == 0, "list: %.*s", (int)n, (char *)out);
     CHECK(qjs_list_compositions(h, NULL, 0, out, 10) == -n, "list: needed size");
     printf("ok   compositions: %s\n", want);
@@ -504,6 +872,18 @@ int main(int argc, char **argv) {
         check_slides(&s, f, 54);
     }
     puts("ok   SlidesCaptionsLong: sampled frames match");
+    // FNV-1a over all frames, as v0.1 rendered them.
+    uint64_t hash = 14695981039346656037u;
+    for (int f = 0; f < 1800; f++) {
+        const size_t len = must_render(h, "HgbLaunch", f, out);
+        parse(out, len, &s);
+        for (size_t i = 0; i < len; i++) hash = (hash ^ out[i]) * 1099511628211u;
+    }
+    CHECK(hash == HGB_LAUNCH_HASH, "HgbLaunch changed: %llx", (unsigned long long)hash);
+    puts("ok   HgbLaunch: 1800 frames are what v0.1 rendered");
+    check_json(h, "example fonts", qjs_list_fonts(h, out, CAP), out, "[]");
+    check_json(h, "example audio", clips(h, "HgbLaunch", "", out, CAP), out, "[]");
+    puts("ok   examples: no custom fonts, no audio");
     qjs_free(h);
 
     pthread_t threads[8];
@@ -517,6 +897,8 @@ int main(int argc, char **argv) {
     puts("ok   errors, small buffers, input props");
     test_encoding(out);
     puts("ok   -0/NaN canonicalization, whitespace, surrogates");
+
+    test_media(argc > 2 ? argv[2] : "/tmp/media.bundle.js", out);
 
     h = open_bundle();
     printf("timing: qjs_new %.2f ms, qjs_load_bundle %.2f ms (%zu bytes)\n", t1 - t0, t2 - t1, bundle_len);

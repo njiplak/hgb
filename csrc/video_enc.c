@@ -1,11 +1,12 @@
-// Hardware H.264 encoder (VideoToolbox) + streaming MP4 muxer. See video_enc.h.
+// Hardware H.264 / HEVC encoder (VideoToolbox) + streaming MP4 muxer. See video_enc.h.
 //
 // Data flow: RGBA -> (vImage, BT.709 limited range) pooled NV12 CVPixelBuffer ->
 // VTCompressionSession -> output callback appends AVCC samples to `mdat` -> venc_close
 // writes `moov`. Only 4 bytes per frame (plus 4 per keyframe) stay in memory.
 //
-// Audio: ExtAudioFile (decode, resample) -> AudioConverter (AAC-LC) -> `mdat`, pulled in
-// one-second chunks between the video chunks by whichever thread is appending video.
+// Audio: clips are only validated and listed while encoding. venc_close mixes them in small
+// blocks, ExtAudioFile (decode, resample) -> float mix -> limiter -> AudioConverter (AAC-LC) ->
+// `mdat`, so memory use does not depend on the duration.
 
 #include "video_enc.h"
 
@@ -37,23 +38,38 @@
 #define AAC_BITRATE_BPS 192000u
 #define AAC_PACKET_FRAMES 1024u
 #define AUDIO_BUFFER_FRAMES 4096u
+#define LIMITER_RELEASE_SEC 0.1
+#define MAX_AUDIO_SEC 1e9
 
 typedef struct {
     uint32_t *v;
     size_t len, cap;
 } U32Vec;
 
-// Attached audio track. The source is treated as endless (leading silence, file, trailing
-// silence), so the track length is decided only by how many packets are pulled.
+// One scheduled source. Its file is open only while the mix is inside [from, to).
 typedef struct {
+    uint8_t *path;
+    size_t path_len;
+    double start, trim, duration;     // seconds; duration <= 0 plays to the end of the file
+    float volume;
+    uint32_t channels;
+    double file_rate;
+    uint64_t from, to;                // output frames, set once the output rate is known
     ExtAudioFileRef file;
+    bool done;
+} Clip;
+
+// The mixed audio track. It is endless (silence wherever no clip plays), so its length is
+// decided only by how many packets are pulled.
+typedef struct {
     AudioConverterRef aac;
     uint32_t rate, channels;
-    uint64_t lead_silence;            // silent frames still to emit before the file
-    bool eof;
+    uint64_t mixed;                   // frames mixed so far
+    float gain;                       // current limiter gain, 1 = inactive
     uint32_t priming;                 // encoder delay, skipped by the edit list
     uint64_t duration;                // audible frames covered so far (excludes priming)
     float *pcm;                       // AUDIO_BUFFER_FRAMES interleaved frames
+    float *clip_pcm;                  // the same, for one clip
     uint8_t *packet;
     uint32_t packet_cap;
     uint64_t bytes;
@@ -64,6 +80,7 @@ typedef struct {
 
 typedef struct {
     uint32_t width, height, fps;
+    bool hevc;
     VTCompressionSessionRef session;
     CVPixelBufferPoolRef pool;
     CVPixelBufferRef last;            // most recently submitted frame (retained)
@@ -87,8 +104,12 @@ typedef struct {
     U32Vec sizes;                     // per-sample byte size
     U32Vec syncs;                     // 1-based keyframe sample numbers
     uint32_t next_frame;              // lowest frame index the next sample may have
-    CMFormatDescriptionRef format;    // SPS/PPS source for avcC (retained)
-    _Atomic(Audio *) audio;           // published once by venc_attach_audio
+    CMFormatDescriptionRef format;    // parameter sets for avcC/hvcC (retained)
+
+    Clip *clips;
+    size_t clip_count, clip_cap;
+    bool attached;                    // venc_attach_audio was used
+    Audio *audio;                     // created by venc_close if there are clips
 } Encoder;
 
 static _Thread_local char tls_err[ERR_CAP];
@@ -257,6 +278,25 @@ static bool put_avcc(Buf *b, CMFormatDescriptionRef fmt) {
     return true;
 }
 
+// The hvcC payload VideoToolbox built for this format, or NULL. Not retained.
+static CFDataRef hvcc_payload(CMFormatDescriptionRef fmt) {
+    CFDictionaryRef atoms = CMFormatDescriptionGetExtension(
+        fmt, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+    if (!atoms || CFGetTypeID(atoms) != CFDictionaryGetTypeID()) return NULL;
+    CFDataRef data = CFDictionaryGetValue(atoms, CFSTR("hvcC"));
+    return data && CFGetTypeID(data) == CFDataGetTypeID() && CFDataGetLength(data) > 23 ? data
+                                                                                        : NULL;
+}
+
+static bool put_hvcc(Buf *b, CMFormatDescriptionRef fmt) {
+    CFDataRef data = hvcc_payload(fmt);
+    if (!data) return false;
+    size_t at = box(b, "hvcC");
+    put(b, CFDataGetBytePtr(data), (size_t)CFDataGetLength(data));
+    end_box(b, at);
+    return true;
+}
+
 // Run-length writer for stts: consecutive samples of equal duration share one entry.
 typedef struct {
     size_t box, count_at;
@@ -372,11 +412,11 @@ static void put_sample_locations(Buf *b, const Chunks *c, const U32Vec *sizes, b
 }
 
 static void put_video_stbl(Buf *b, const Encoder *e, const Chunks *chunks, bool wide,
-                           bool *avcc_ok) {
+                           bool *config_ok) {
     const size_t stbl = box(b, "stbl");
     size_t stsd = full_box(b, "stsd", 0, 0);
     put32(b, 1);
-    size_t avc1 = box(b, "avc1");
+    size_t entry = box(b, e->hevc ? "hvc1" : "avc1");
     put_zeros(b, 6);
     put16(b, 1);  // data reference index
     put_zeros(b, 16);
@@ -389,7 +429,7 @@ static void put_video_stbl(Buf *b, const Encoder *e, const Chunks *chunks, bool 
     put_zeros(b, 32);  // compressor name
     put16(b, 24);
     put16(b, 0xFFFF);
-    *avcc_ok = put_avcc(b, e->format);
+    *config_ok = e->hevc ? put_hvcc(b, e->format) : put_avcc(b, e->format);
     size_t colr = box(b, "colr");
     put_tag(b, "nclx");
     put16(b, 1);  // BT.709 primaries / transfer / matrix
@@ -401,7 +441,7 @@ static void put_video_stbl(Buf *b, const Encoder *e, const Chunks *chunks, bool 
     put32(b, 1);
     put32(b, 1);
     end_box(b, pasp);
-    end_box(b, avc1);
+    end_box(b, entry);
     end_box(b, stsd);
 
     Stts stts = begin_stts(b);
@@ -525,7 +565,7 @@ static void put_dinf(Buf *b) {
 }
 
 static void put_video_trak(Buf *b, const Encoder *e, uint64_t dur, const Chunks *chunks,
-                           bool wide_offsets, bool *avcc_ok) {
+                           bool wide_offsets, bool *config_ok) {
     size_t trak = box(b, "trak");
     put_tkhd(b, 1, dur, 0, e->width, e->height);
     size_t mdia = box(b, "mdia");
@@ -535,7 +575,7 @@ static void put_video_trak(Buf *b, const Encoder *e, uint64_t dur, const Chunks 
     put_zeros(b, 8);
     end_box(b, vmhd);
     put_dinf(b);
-    put_video_stbl(b, e, chunks, wide_offsets, avcc_ok);
+    put_video_stbl(b, e, chunks, wide_offsets, config_ok);
     end_box(b, minf);
     end_box(b, mdia);
     end_box(b, trak);
@@ -568,8 +608,8 @@ static void put_audio_trak(Buf *b, const Audio *a, uint64_t movie_dur, const Chu
     end_box(b, trak);
 }
 
-static void put_moov(Buf *b, const Encoder *e, bool *avcc_ok) {
-    const Audio *a = atomic_load(&e->audio);
+static void put_moov(Buf *b, const Encoder *e, bool *config_ok) {
+    const Audio *a = e->audio;
     uint64_t dur = e->sizes.len;
     for (size_t i = 0; i < e->hold_extra.len; i++) dur += e->hold_extra.v[i];
     dur *= TICKS_PER_FRAME;
@@ -593,7 +633,7 @@ static void put_moov(Buf *b, const Encoder *e, bool *avcc_ok) {
     put_zeros(b, 24);
     put32(b, a ? 3 : 2);  // next track id
     end_box(b, mvhd);
-    put_video_trak(b, e, dur, &video, wide_offsets, avcc_ok);
+    put_video_trak(b, e, dur, &video, wide_offsets, config_ok);
     if (a) put_audio_trak(b, a, dur, &audio, wide_offsets);
     end_box(b, moov);
 done:
@@ -618,7 +658,7 @@ static bool write_file_head(Encoder *e) {
     put32(&b, 512);
     put_tag(&b, "isom");
     put_tag(&b, "iso2");
-    put_tag(&b, "avc1");
+    if (!e->hevc) put_tag(&b, "avc1");
     put_tag(&b, "mp41");
     end_box(&b, ftyp);
     e->mdat_start = b.len;
@@ -634,10 +674,10 @@ static bool write_file_head(Encoder *e) {
 
 static void write_file_tail(Encoder *e) {
     Buf b = {0};
-    bool avcc_ok = false;
-    put_moov(&b, e, &avcc_ok);
+    bool config_ok = false;
+    put_moov(&b, e, &config_ok);
     if (b.oom) fail(e, "out of memory building moov");
-    else if (!avcc_ok) fail(e, "encoder produced unusable SPS/PPS");
+    else if (!config_ok) fail(e, "encoder produced unusable parameter sets");
     else write_all(e, b.p, b.len);
     free(b.p);
     if (atomic_load(&e->failed)) return;
@@ -665,8 +705,8 @@ static void write_file_tail(Encoder *e) {
 static void free_audio(Audio *a) {
     if (!a) return;
     if (a->aac) AudioConverterDispose(a->aac);
-    if (a->file) ExtAudioFileDispose(a->file);
     free(a->pcm);
+    free(a->clip_pcm);
     free(a->packet);
     free(a->sizes.v);
     free(a->chunk_at.v);
@@ -674,42 +714,129 @@ static void free_audio(Audio *a) {
     free(a);
 }
 
-// AudioConverter input: leading silence, then the file, then silence forever.
+static void close_clip(Clip *c) {
+    if (c->file) ExtAudioFileDispose(c->file);
+    c->file = NULL;
+}
+
+static AudioStreamBasicDescription float_pcm(uint32_t rate, uint32_t channels) {
+    const UInt32 frame_bytes = channels * (UInt32)sizeof(float);
+    return (AudioStreamBasicDescription){
+        .mSampleRate = rate,
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
+        .mBytesPerPacket = frame_bytes,
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = frame_bytes,
+        .mChannelsPerFrame = channels,
+        .mBitsPerChannel = 32,
+    };
+}
+
+static OSStatus open_audio_file(const Clip *c, ExtAudioFileRef *file) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, c->path, (CFIndex)c->path_len,
+                                                           false);
+    if (!url) return kAudioFileFileNotFoundError;
+    const OSStatus st = ExtAudioFileOpenURL(url, file);
+    CFRelease(url);
+    return st;
+}
+
+// Opens a clip for mixing, positioned at its trim point.
+static OSStatus start_clip(Clip *c, uint32_t rate) {
+    const AudioStreamBasicDescription pcm = float_pcm(rate, c->channels);
+    OSStatus st = open_audio_file(c, &c->file);
+    if (st == noErr)
+        st = ExtAudioFileSetProperty(c->file, kExtAudioFileProperty_ClientDataFormat, sizeof pcm,
+                                     &pcm);
+    if (st == noErr && c->trim > 0) {
+        SInt64 frames = 0;
+        UInt32 size = sizeof frames;
+        st = ExtAudioFileGetProperty(c->file, kExtAudioFileProperty_FileLengthFrames, &size,
+                                     &frames);
+        const SInt64 at = llround(c->trim * c->file_rate);
+        if (st == noErr && at >= frames) c->done = true;
+        else if (st == noErr) st = ExtAudioFileSeek(c->file, at);
+    }
+    return st;
+}
+
+// Adds the part of clip `c` that falls into the block of `n` frames at a->mixed.
+static OSStatus mix_clip(Audio *a, Clip *c, uint32_t n) {
+    const uint64_t block_end = a->mixed + n;
+    if (c->done || c->from >= block_end || c->from >= c->to) return noErr;
+    if (!c->file) {
+        const OSStatus st = start_clip(c, a->rate);
+        if (st != noErr) return st;
+    }
+    uint32_t at = c->from > a->mixed ? (uint32_t)(c->from - a->mixed) : 0;
+    const uint32_t end = c->to < block_end ? (uint32_t)(c->to - a->mixed) : n;
+    while (!c->done && at < end) {
+        UInt32 got = end - at;
+        const UInt32 bytes = got * c->channels * (UInt32)sizeof(float);
+        AudioBufferList list = {1, {{c->channels, bytes, a->clip_pcm}}};
+        const OSStatus st = ExtAudioFileRead(c->file, &got, &list);
+        if (st != noErr) return st;
+        if (got == 0) c->done = true;
+        float *out = a->pcm + (size_t)at * a->channels;
+        for (uint32_t i = 0; i < got; i++)
+            for (uint32_t ch = 0; ch < a->channels; ch++)  // mono goes to both sides
+                out[i * a->channels + ch] +=
+                    c->volume * a->clip_pcm[i * c->channels + (c->channels == 2 ? ch : 0)];
+        at += got;
+    }
+    if (c->to <= block_end) c->done = true;
+    if (c->done) close_clip(c);
+    return noErr;
+}
+
+// Peak limiter: leaves everything within [-1, 1] untouched. A louder sample lowers the gain
+// just enough, for both channels, and the gain then recovers gradually, so there are no steps.
+static void limit(Audio *a, uint32_t n) {
+    float peak = 0;
+    vDSP_maxmgv(a->pcm, 1, &peak, (vDSP_Length)n * a->channels);
+    if (a->gain == 1 && peak <= 1) return;
+    const float release = (float)(1 / (LIMITER_RELEASE_SEC * a->rate));
+    for (uint32_t i = 0; i < n; i++) {
+        float *x = a->pcm + (size_t)i * a->channels;
+        const float level = a->channels == 2 ? fmaxf(fabsf(x[0]), fabsf(x[1])) : fabsf(x[0]);
+        a->gain += (1 - a->gain) * release;
+        if (a->gain > 0.9999f) a->gain = 1;
+        if (level * a->gain > 1) a->gain = 1 / level;
+        for (uint32_t ch = 0; ch < a->channels; ch++) x[ch] *= a->gain;
+    }
+}
+
+// AudioConverter input: the next block of the mix.
 static OSStatus audio_input(AudioConverterRef conv, UInt32 *io_frames, AudioBufferList *out,
                             AudioStreamPacketDescription **desc, void *ctx) {
     (void)conv;
     (void)desc;
-    Audio *a = ctx;
-    UInt32 n = *io_frames < AUDIO_BUFFER_FRAMES ? *io_frames : AUDIO_BUFFER_FRAMES;
-    const UInt32 frame_bytes = a->channels * (UInt32)sizeof(float);
-    bool silent = true;
-    if (a->lead_silence) {
-        if (n > a->lead_silence) n = (UInt32)a->lead_silence;
-        a->lead_silence -= n;
-    } else if (!a->eof) {
-        UInt32 got = n;
-        AudioBufferList list = {1, {{a->channels, n * frame_bytes, a->pcm}}};
-        OSStatus st = ExtAudioFileRead(a->file, &got, &list);
+    Encoder *e = ctx;
+    Audio *a = e->audio;
+    const UInt32 n = *io_frames < AUDIO_BUFFER_FRAMES ? *io_frames : AUDIO_BUFFER_FRAMES;
+    const UInt32 bytes = n * a->channels * (UInt32)sizeof(float);
+    memset(a->pcm, 0, bytes);
+    for (size_t i = 0; i < e->clip_count; i++) {
+        Clip *c = &e->clips[i];
+        const OSStatus st = mix_clip(a, c, n);
         if (st != noErr) {
+            fail(e, "cannot read audio file %.*s (%d)", (int)c->path_len, (const char *)c->path,
+                 (int)st);
             *io_frames = 0;
             return st;
         }
-        if (got) {
-            n = got;
-            silent = false;
-        } else {
-            a->eof = true;
-        }
     }
-    if (silent) memset(a->pcm, 0, (size_t)n * frame_bytes);
+    limit(a, n);
+    a->mixed += n;
     out->mNumberBuffers = 1;
-    out->mBuffers[0] = (AudioBuffer){a->channels, n * frame_bytes, a->pcm};
+    out->mBuffers[0] = (AudioBuffer){a->channels, bytes, a->pcm};
     *io_frames = n;
     return noErr;
 }
 
 // Appends one audio chunk that extends the track to the end of the first `video_frames`
-// frames. Runs wherever video samples are appended, so it shares their serialization.
+// frames.
 static void pump_audio(Encoder *e, Audio *a, uint32_t video_frames) {
     a->duration = ((uint64_t)video_frames * a->rate + e->fps - 1) / e->fps;
     const uint64_t end = a->priming + a->duration;
@@ -718,7 +845,7 @@ static void pump_audio(Encoder *e, Audio *a, uint32_t video_frames) {
         UInt32 count = 1;
         AudioStreamPacketDescription desc = {0};
         AudioBufferList list = {1, {{a->channels, a->packet_cap, a->packet}}};
-        OSStatus st = AudioConverterFillComplexBuffer(a->aac, audio_input, a, &count, &list,
+        OSStatus st = AudioConverterFillComplexBuffer(a->aac, audio_input, e, &count, &list,
                                                       &desc);
         if (st != noErr || count != 1 || desc.mDataByteSize == 0) {
             fail(e, "audio encode failed (%d)", (int)st);
@@ -738,78 +865,39 @@ static void pump_audio(Encoder *e, Audio *a, uint32_t video_frames) {
         fail(e, "out of memory");
 }
 
-static bool open_audio_source(Encoder *e, Audio *a, const uint8_t *path, size_t path_len,
-                              double offset_sec) {
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)path_len, false);
-    if (!url) {
-        set_err(e, "invalid audio path");
+// Chooses the output format, creates the AAC encoder and resolves clip times to frames.
+static bool create_audio(Encoder *e) {
+    Audio *a = e->audio = calloc(1, sizeof *a);
+    if (!a) {
+        fail(e, "out of memory");
         return false;
     }
-    OSStatus st = ExtAudioFileOpenURL(url, &a->file);
-    CFRelease(url);
-    if (st != noErr) {
-        set_err(e, "cannot open audio file (%d)", (int)st);
-        return false;
+    // Keep the two universally playable rates; resample anything else, or a mixture, to 44.1.
+    a->rate = 48000;
+    a->channels = e->clip_count == 1 ? e->clips[0].channels : 2;
+    a->gain = 1;
+    for (size_t i = 0; i < e->clip_count; i++)
+        if (fmod(e->clips[i].file_rate, 48000) != 0) a->rate = 44100;
+    for (size_t i = 0; i < e->clip_count; i++) {
+        Clip *c = &e->clips[i];
+        c->from = (uint64_t)llround(c->start * a->rate);
+        // Rounding the end, not the length, lets back-to-back clips meet exactly.
+        c->to = c->duration > 0 ? (uint64_t)llround((c->start + c->duration) * a->rate)
+                                : UINT64_MAX;
+        c->done = c->volume == 0;
     }
-    AudioStreamBasicDescription src = {0};
-    UInt32 size = sizeof src;
-    st = ExtAudioFileGetProperty(a->file, kExtAudioFileProperty_FileDataFormat, &size, &src);
-    if (st != noErr || !(src.mSampleRate > 0)) {
-        set_err(e, "cannot read audio format (%d)", (int)st);
-        return false;
-    }
-    if (src.mChannelsPerFrame < 1 || src.mChannelsPerFrame > 2) {
-        set_err(e, "audio has %u channels: only mono and stereo are supported",
-                (unsigned)src.mChannelsPerFrame);
-        return false;
-    }
-    a->channels = src.mChannelsPerFrame;
-    // Keep the two universally playable rates; resample anything else to the nearest family.
-    a->rate = fmod(src.mSampleRate, 48000) == 0 ? 48000 : 44100;
 
-    const UInt32 frame_bytes = a->channels * (UInt32)sizeof(float);
-    const AudioStreamBasicDescription pcm = {
-        .mSampleRate = a->rate,
-        .mFormatID = kAudioFormatLinearPCM,
-        .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
-        .mBytesPerPacket = frame_bytes,
-        .mFramesPerPacket = 1,
-        .mBytesPerFrame = frame_bytes,
-        .mChannelsPerFrame = a->channels,
-        .mBitsPerChannel = 32,
-    };
+    const AudioStreamBasicDescription pcm = float_pcm(a->rate, a->channels);
     const AudioStreamBasicDescription aac = {
         .mSampleRate = a->rate,
         .mFormatID = kAudioFormatMPEG4AAC,
         .mFramesPerPacket = AAC_PACKET_FRAMES,
         .mChannelsPerFrame = a->channels,
     };
-    st = ExtAudioFileSetProperty(a->file, kExtAudioFileProperty_ClientDataFormat, sizeof pcm,
-                                 &pcm);
-    if (st != noErr) {
-        set_err(e, "cannot decode audio file (%d)", (int)st);
-        return false;
-    }
-
-    if (offset_sec < 0) {
-        a->lead_silence = (uint64_t)llround(-offset_sec * a->rate);
-    } else if (offset_sec > 0) {
-        SInt64 frames = 0;
-        size = sizeof frames;
-        st = ExtAudioFileGetProperty(a->file, kExtAudioFileProperty_FileLengthFrames, &size,
-                                     &frames);
-        const SInt64 at = llround(offset_sec * src.mSampleRate);  // in file-rate frames
-        if (st == noErr && at >= frames) a->eof = true;
-        else if (st == noErr) st = ExtAudioFileSeek(a->file, at);
-        if (st != noErr) {
-            set_err(e, "cannot seek audio file (%d)", (int)st);
-            return false;
-        }
-    }
-
     const UInt32 bitrate = AAC_BITRATE_BPS;
     AudioConverterPrimeInfo prime = {0};
     UInt32 prime_size = sizeof prime, cap_size = sizeof a->packet_cap;
+    OSStatus st;
     if ((st = AudioConverterNew(&pcm, &aac, &a->aac)) ||
         (st = AudioConverterSetProperty(a->aac, kAudioConverterEncodeBitRate, sizeof bitrate,
                                         &bitrate)) ||
@@ -818,51 +906,138 @@ static bool open_audio_source(Encoder *e, Audio *a, const uint8_t *path, size_t 
         (st = AudioConverterGetProperty(a->aac,
                                         kAudioConverterPropertyMaximumOutputPacketSize,
                                         &cap_size, &a->packet_cap))) {
-        set_err(e, "cannot create AAC encoder (%d)", (int)st);
+        fail(e, "cannot create AAC encoder (%d)", (int)st);
         return false;
     }
     a->priming = prime.leadingFrames;
-    a->pcm = malloc((size_t)AUDIO_BUFFER_FRAMES * frame_bytes);
+    a->pcm = malloc((size_t)AUDIO_BUFFER_FRAMES * 2 * sizeof(float));
+    a->clip_pcm = malloc((size_t)AUDIO_BUFFER_FRAMES * 2 * sizeof(float));
     a->packet = malloc(a->packet_cap);
-    if (!a->pcm || !a->packet) {
-        set_err(e, "out of memory");
+    if (!a->pcm || !a->clip_pcm || !a->packet) {
+        fail(e, "out of memory");
         return false;
     }
     return true;
+}
+
+// Mixes, encodes and writes the whole audio track after the video, in one-second chunks.
+static void write_audio(Encoder *e) {
+    if (!create_audio(e)) return;
+    for (uint32_t done = 0; done < e->frames && !atomic_load(&e->failed);) {
+        done = e->frames - done > e->fps ? done + e->fps : e->frames;
+        pump_audio(e, e->audio, done);
+    }
+}
+
+int32_t venc_add_audio_clip(uint64_t handle, const uint8_t *path_ptr, size_t path_len,
+                            double timeline_start_sec, double source_trim_start_sec,
+                            double duration_sec, float volume) {
+    Encoder *e = (Encoder *)(uintptr_t)handle;
+    if (!e || atomic_load(&e->failed)) return -1;
+    if (!path_ptr || path_len == 0 || memchr(path_ptr, 0, path_len)) {
+        set_err(e, "invalid audio path");
+        return -1;
+    }
+    // Written so that NaN is rejected too.
+    if (!(timeline_start_sec >= 0 && timeline_start_sec <= MAX_AUDIO_SEC) ||
+        !(source_trim_start_sec >= 0 && source_trim_start_sec <= MAX_AUDIO_SEC) ||
+        isnan(duration_sec)) {
+        set_err(e, "invalid audio clip timing");
+        return -1;
+    }
+    if (!(volume >= 0 && volume <= 1000)) {
+        set_err(e, "invalid audio volume: need 0..1000");
+        return -1;
+    }
+    Clip c = {.path_len = path_len,
+              .start = timeline_start_sec,
+              .trim = source_trim_start_sec,
+              .duration = duration_sec > MAX_AUDIO_SEC ? 0 : duration_sec,
+              .volume = volume};
+    if (e->clip_count == e->clip_cap) {
+        const size_t cap = e->clip_cap ? e->clip_cap * 2 : 8;
+        Clip *p = realloc(e->clips, cap * sizeof *p);
+        if (!p) {
+            set_err(e, "out of memory");
+            return -1;
+        }
+        e->clips = p;
+        e->clip_cap = cap;
+    }
+    c.path = malloc(path_len);
+    if (!c.path) {
+        set_err(e, "out of memory");
+        return -1;
+    }
+    memcpy(c.path, path_ptr, path_len);
+
+    // Check now that the file can be decoded; venc_close opens it again when its turn comes.
+    int32_t rc = -1;
+    AudioStreamBasicDescription src = {0};
+    UInt32 size = sizeof src;
+    OSStatus st = open_audio_file(&c, &c.file);
+    if (st == kAudioFileInvalidFileError) {
+        // What Core Audio reports for a valid MP4 that only holds video.
+        set_err(e, "file has no readable audio track (%d)", (int)st);
+        rc = VENC_NO_AUDIO_TRACK;
+        goto reject;
+    }
+    if (st != noErr) {
+        set_err(e, "cannot open audio file (%d)", (int)st);
+        goto reject;
+    }
+    st = ExtAudioFileGetProperty(c.file, kExtAudioFileProperty_FileDataFormat, &size, &src);
+    if (st != noErr || !(src.mSampleRate > 0)) {
+        set_err(e, "cannot read audio format (%d)", (int)st);
+        goto reject;
+    }
+    if (src.mChannelsPerFrame < 1 || src.mChannelsPerFrame > 2) {
+        set_err(e, "audio has %u channels: only mono and stereo are supported",
+                (unsigned)src.mChannelsPerFrame);
+        goto reject;
+    }
+    c.channels = src.mChannelsPerFrame;
+    c.file_rate = src.mSampleRate;
+    const AudioStreamBasicDescription pcm = float_pcm(44100, c.channels);
+    st = ExtAudioFileSetProperty(c.file, kExtAudioFileProperty_ClientDataFormat, sizeof pcm, &pcm);
+    if (st != noErr) {
+        set_err(e, "cannot decode audio file (%d)", (int)st);
+        goto reject;
+    }
+    close_clip(&c);
+    e->clips[e->clip_count++] = c;
+    return 0;
+reject:
+    close_clip(&c);
+    free(c.path);
+    return rc;
 }
 
 int32_t venc_attach_audio(uint64_t handle, const uint8_t *audio_path_ptr, size_t audio_path_len,
                           double offset_sec) {
     Encoder *e = (Encoder *)(uintptr_t)handle;
     if (!e || atomic_load(&e->failed)) return -1;
-    if (!audio_path_ptr || audio_path_len == 0 || memchr(audio_path_ptr, 0, audio_path_len)) {
-        set_err(e, "invalid audio path");
-        return -1;
-    }
-    if (!(fabs(offset_sec) <= 1e9)) {  // also rejects NaN
+    if (!(fabs(offset_sec) <= MAX_AUDIO_SEC)) {  // also rejects NaN
         set_err(e, "invalid audio offset");
         return -1;
     }
-    if (atomic_load(&e->audio)) {
+    if (e->attached) {
         set_err(e, "audio is already attached");
         return -1;
     }
-    Audio *a = calloc(1, sizeof *a);
-    if (!a) {
-        set_err(e, "out of memory");
-        return -1;
-    }
-    if (!open_audio_source(e, a, audio_path_ptr, audio_path_len, offset_sec)) {
-        free_audio(a);
-        return -1;
-    }
-    atomic_store(&e->audio, a);  // the output callback may start pulling from here on
-    return 0;
+    const int32_t rc = venc_add_audio_clip(handle, audio_path_ptr, audio_path_len,
+                                           fmax(-offset_sec, 0), fmax(offset_sec, 0), 0, 1);
+    if (rc == 0) e->attached = true;
+    return rc;
 }
 
 // ---------------------------------------------------------------- VideoToolbox output
 
-static bool same_parameter_sets(CMFormatDescriptionRef a, CMFormatDescriptionRef b) {
+static bool same_parameter_sets(CMFormatDescriptionRef a, CMFormatDescriptionRef b, bool hevc) {
+    if (hevc) {
+        CFDataRef da = hvcc_payload(a), db = hvcc_payload(b);
+        return da && db && CFEqual(da, db);
+    }
     size_t na = 0, nb = 0;
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex(a, 0, NULL, NULL, &na, NULL);
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex(b, 0, NULL, NULL, &nb, NULL);
@@ -899,8 +1074,8 @@ static void append_sample(Encoder *e, CMSampleBufferRef sb) {
     }
     if (!e->format) {
         e->format = (CMFormatDescriptionRef)CFRetain(fmt);
-    } else if (e->format != fmt && !same_parameter_sets(e->format, fmt)) {
-        fail(e, "encoder changed SPS/PPS mid-stream");
+    } else if (e->format != fmt && !same_parameter_sets(e->format, fmt, e->hevc)) {
+        fail(e, "encoder changed parameter sets mid-stream");
         return;
     }
     // stts/no-ctts muxing is only valid if output order == presentation order. (venc_close
@@ -910,13 +1085,6 @@ static void append_sample(Encoder *e, CMSampleBufferRef sb) {
         fail(e, "encoder output out of order at sample %zu", e->sizes.len);
         return;
     }
-    // Interleave: a new second of video starts a new chunk, preceded by the audio so far.
-    Audio *a = atomic_load(&e->audio);
-    if (a && e->next_frame && frame / e->fps != (e->next_frame - 1) / e->fps) {
-        pump_audio(e, a, (uint32_t)frame);
-        if (atomic_load(&e->failed)) return;
-    }
-
     const size_t total = CMBlockBufferGetDataLength(data);
     if (total == 0 || total > UINT32_MAX) {
         fail(e, "bad encoded sample size %zu", total);
@@ -967,12 +1135,22 @@ static OSStatus set_int(VTCompressionSessionRef s, CFStringRef key, int64_t v) {
     return st;
 }
 
-static bool create_session(Encoder *e, uint32_t bitrate) {
+static OSStatus set_double(VTCompressionSessionRef s, CFStringRef key, double v) {
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberDoubleType, &v);
+    OSStatus st = VTSessionSetProperty(s, key, n);
+    CFRelease(n);
+    return st;
+}
+
+// bitrate 0 leaves the average unset, which is only valid together with a quality.
+static bool create_session(Encoder *e, uint32_t bitrate, float quality) {
     const void *k[] = {kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder};
     const void *v[] = {kCFBooleanTrue};
     CFDictionaryRef spec = make_dict(k, v, 1);
     OSStatus st = VTCompressionSessionCreate(NULL, (int32_t)e->width, (int32_t)e->height,
-                                             kCMVideoCodecType_H264, spec, NULL, NULL,
+                                             e->hevc ? kCMVideoCodecType_HEVC
+                                                     : kCMVideoCodecType_H264,
+                                             spec, NULL, NULL,
                                              on_encoded, e, &e->session);
     CFRelease(spec);
     if (st != noErr) {
@@ -985,8 +1163,10 @@ static bool create_session(Encoder *e, uint32_t bitrate) {
     if ((st = VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering,
                                    kCFBooleanFalse)) ||
         (st = VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel,
-                                   kVTProfileLevel_H264_High_AutoLevel)) ||
-        (st = set_int(s, kVTCompressionPropertyKey_AverageBitRate, bitrate)) ||
+                                   e->hevc ? kVTProfileLevel_HEVC_Main_AutoLevel
+                                           : kVTProfileLevel_H264_High_AutoLevel)) ||
+        (bitrate && (st = set_int(s, kVTCompressionPropertyKey_AverageBitRate, bitrate))) ||
+        (quality > 0 && (st = set_double(s, kVTCompressionPropertyKey_Quality, quality))) ||
         (st = VTSessionSetProperty(s, kVTCompressionPropertyKey_ColorPrimaries,
                                    kCMFormatDescriptionColorPrimaries_ITU_R_709_2)) ||
         (st = VTSessionSetProperty(s, kVTCompressionPropertyKey_TransferFunction,
@@ -999,7 +1179,11 @@ static bool create_session(Encoder *e, uint32_t bitrate) {
     // Hints: an encoder that lacks one still produces a valid stream.
     VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
     VTSessionSetProperty(s, kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse);
-    VTSessionSetProperty(s, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+    if (e->hevc)
+        VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
+    else
+        VTSessionSetProperty(s, kVTCompressionPropertyKey_H264EntropyMode,
+                             kVTH264EntropyMode_CABAC);
     set_int(s, kVTCompressionPropertyKey_ExpectedFrameRate, e->fps);
     set_int(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, (int64_t)e->fps * 2);
     VTCompressionSessionPrepareToEncodeFrames(s);
@@ -1054,13 +1238,18 @@ static void destroy(Encoder *e) {
     free(e->syncs.v);
     free(e->hold_sample.v);
     free(e->hold_extra.v);
-    free_audio(atomic_load(&e->audio));
+    free_audio(e->audio);
+    for (size_t i = 0; i < e->clip_count; i++) {
+        close_clip(&e->clips[i]);
+        free(e->clips[i].path);
+    }
+    free(e->clips);
     pthread_mutex_destroy(&e->lock);
     free(e);
 }
 
-uint64_t venc_open(const uint8_t *path_ptr, size_t path_len, uint32_t width, uint32_t height,
-                   uint32_t fps, uint32_t bitrate_bps) {
+uint64_t venc_open_ex(const uint8_t *path_ptr, size_t path_len, uint32_t width, uint32_t height,
+                      uint32_t fps, uint32_t bitrate_bps, uint32_t codec, float quality) {
     tls_err[0] = 0;
     if (!path_ptr || path_len == 0 || memchr(path_ptr, 0, path_len)) {
         snprintf(tls_err, ERR_CAP, "invalid output path");
@@ -1075,7 +1264,16 @@ uint64_t venc_open(const uint8_t *path_ptr, size_t path_len, uint32_t width, uin
         snprintf(tls_err, ERR_CAP, "invalid fps %u: need 1..1000", fps);
         return 0;
     }
-    if (bitrate_bps == 0) bitrate_bps = DEFAULT_BITRATE_BPS;
+    if (codec > 1) {
+        snprintf(tls_err, ERR_CAP, "invalid codec %u: need 0 (H.264) or 1 (HEVC)", codec);
+        return 0;
+    }
+    if (quality != 0 && !(quality >= 0.01f && quality <= 1.0f)) {  // also rejects NaN
+        snprintf(tls_err, ERR_CAP, "invalid quality %g: need 0.01..1, or 0 to use the bitrate",
+                 (double)quality);
+        return 0;
+    }
+    if (bitrate_bps == 0 && quality == 0) bitrate_bps = DEFAULT_BITRATE_BPS;
     if (bitrate_bps > MAX_BITRATE_BPS) {  // must stay ahead of any VideoToolbox call
         snprintf(tls_err, ERR_CAP, "invalid bitrate %u bps: maximum is %u", bitrate_bps,
                  MAX_BITRATE_BPS);
@@ -1094,10 +1292,11 @@ uint64_t venc_open(const uint8_t *path_ptr, size_t path_len, uint32_t width, uin
     e->width = width;
     e->height = height;
     e->fps = fps;
+    e->hevc = codec == 1;
     pthread_mutex_init(&e->lock, NULL);
 
     // Touch the filesystem last so a rejected configuration never truncates a file.
-    bool ok = create_session(e, bitrate_bps) && create_pool(e);
+    bool ok = create_session(e, bitrate_bps, quality) && create_pool(e);
     if (ok) {
         e->file = fopen(path, "wb");
         if (!e->file) {
@@ -1116,6 +1315,11 @@ uint64_t venc_open(const uint8_t *path_ptr, size_t path_len, uint32_t width, uin
         return 0;
     }
     return (uint64_t)(uintptr_t)e;
+}
+
+uint64_t venc_open(const uint8_t *path_ptr, size_t path_len, uint32_t width, uint32_t height,
+                   uint32_t fps, uint32_t bitrate_bps) {
+    return venc_open_ex(path_ptr, path_len, width, height, fps, bitrate_bps, 0, 0);
 }
 
 // ---------------------------------------------------------------- encoding
@@ -1250,10 +1454,8 @@ int32_t venc_set_vfr_holds(uint64_t handle, int32_t enable) {
     e->vfr_holds = enable != 0;
     // The keyframe interval counts encoded frames, which can now each last two seconds. Also
     // bound it in time (0 = unbounded) so seeking stays as fast as with constant frame rate.
-    const double seconds = e->vfr_holds ? 2.0 : 0.0;
-    CFNumberRef n = CFNumberCreate(NULL, kCFNumberDoubleType, &seconds);
-    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, n);
-    CFRelease(n);
+    set_double(e->session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+               e->vfr_holds ? 2.0 : 0.0);
     return 0;
 }
 
@@ -1263,13 +1465,16 @@ int32_t venc_close(uint64_t handle) {
     tls_err[0] = 0;
 
     OSStatus st = VTCompressionSessionCompleteFrames(e->session, kCMTimeInvalid);
+    // Loading `completed` also orders everything the callbacks wrote before the reads below.
+    const uint32_t completed = atomic_load(&e->completed);
     if (st != noErr) fail(e, "flushing encoder failed (%d)", (int)st);
     else if (e->submitted == 0) fail(e, "no frames were written");
+    else if (completed != e->submitted)
+        fail(e, "encoder finished %u of %u frames", completed, e->submitted);
     else if (!atomic_load(&e->failed) && e->sizes.len != e->submitted)
         fail(e, "encoder returned %zu of %u frames", e->sizes.len, e->submitted);
 
-    Audio *a = atomic_load(&e->audio);
-    if (a && !atomic_load(&e->failed)) pump_audio(e, a, e->frames);
+    if (e->clip_count && !atomic_load(&e->failed)) write_audio(e);
 
     if (!atomic_load(&e->failed)) write_file_tail(e);
     FILE *f = e->file;

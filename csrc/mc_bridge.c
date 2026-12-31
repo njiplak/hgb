@@ -1,10 +1,12 @@
 // See mc_bridge.h. The JS side (js/mc/) plays the scenes and draws through
 // __mcNative, whose functions append DLR1 commands to a buffer. Text is
-// measured with CoreText by __mc_measure_text() and __mc_font_metrics().
+// measured with CoreText by __mc_measure_text() and __mc_font_metrics(). Images
+// and videos are only probed here (__mc_probe_*); the host program decodes them.
 #include "mc_bridge.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreText/CoreText.h>
+#include <ImageIO/ImageIO.h>
 #include <float.h>
 #include <math.h>
 #include <pthread.h>
@@ -20,7 +22,7 @@ enum {
     MAX_POINTS = 65536, // per path
     MAX_DASHES = 255,
     MAX_STOPS = 255,
-    FAMILY_COUNT = 3,
+    FIRST_CUSTOM_FAMILY = 3, // after Sans, Mono and Math
     MAX_FACES = 64,
     MAX_OPTICAL = 128, // optical sizes, in whole pixels
     CACHE_SLOTS = 1 << 15, // power of two
@@ -55,7 +57,7 @@ typedef struct {
 typedef struct {
     JSRuntime *rt;
     JSContext *ctx;
-    JSValue list, describe, render, reset; // functions of __mcHost
+    JSValue list, describe, audio_clips, render, reset; // functions of __mcHost
     Buf out;
     uint32_t cmd_count;
     bool oom;
@@ -156,6 +158,14 @@ static uint8_t *put_f32(uint8_t *p, double v) {
     return put_u32(p, bits);
 }
 
+static uint8_t *put_f64(uint8_t *p, double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    if (v != v) bits = 0x7ff8000000000000u;
+    else if (v == 0) bits = 0;
+    return put_u32(put_u32(p, (uint32_t)bits), (uint32_t)(bits >> 32));
+}
+
 static uint32_t to_uint(double v, uint32_t max) {
     if (!(v > 0)) return 0;
     return v >= max ? max : (uint32_t)v;
@@ -175,11 +185,12 @@ static uint8_t *command(Bridge *b, uint8_t tag, size_t size) {
 
 static void finish(Bridge *b, const uint8_t *end) { b->out.len = (size_t)(end - b->out.data); }
 
-// Fields of the commands as they are passed from JS: f32, u8, u16 or color.
+// Fields of the commands as they are passed from JS: f32, f64, u8, u16 or color.
 static uint8_t *put_fields(uint8_t *p, const char *types, const double *v) {
     for (; *types; types++, v++) {
         switch (*types) {
         case 'f': p = put_f32(p, *v); break;
+        case 'd': p = put_f64(p, *v); break;
         case 'c': p = put_u32(p, to_uint(*v, UINT32_MAX)); break;
         case 'h': p = put_u16(p, (uint16_t)to_uint(*v, UINT16_MAX)); break;
         case 'b': *p++ = (uint8_t)to_uint(*v, UINT8_MAX); break;
@@ -329,6 +340,184 @@ NATIVE(native_text) {
     }
     JS_FreeCString(ctx, text);
     return JS_UNDEFINED;
+}
+
+// drawImage(x, y, w, h, radius, fit, opacity, path) and drawVideo(..., opacity, time, path).
+static JSValue native_media(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int magic) {
+    (void)self, (void)argc;
+    Bridge *b = JS_GetContextOpaque(ctx);
+    const int fields = magic == 16 ? 7 : 8;
+    double v[8];
+    if (!read_numbers(ctx, argv, fields, v)) return JS_EXCEPTION;
+    size_t len;
+    const char *path = JS_ToCStringLen(ctx, &len, argv[fields]);
+    if (!path) return JS_EXCEPTION;
+    uint8_t *p = len <= UINT32_MAX ? command(b, (uint8_t)magic, 64 + len) : NULL;
+    if (p) {
+        p = put_fields(p, "fffffb", v);
+        *p++ = 0; // reserved
+        p = put_fields(p, magic == 16 ? "f" : "fd", v + 6);
+        p = put_u32(p, (uint32_t)len);
+        finish(b, put_text(p, path, len));
+    }
+    JS_FreeCString(ctx, path);
+    return JS_UNDEFINED;
+}
+
+// ---- Media probing ---------------------------------------------------------
+
+static JSValue number_array(JSContext *ctx, const double *values, uint32_t count) {
+    JSValue result = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < count && !JS_IsException(result); i++) {
+        if (JS_SetPropertyUint32(ctx, result, i, JS_NewFloat64(ctx, values[i])) < 0) {
+            JS_FreeValue(ctx, result);
+            result = JS_EXCEPTION;
+        }
+    }
+    return result;
+}
+
+static bool image_size(const char *path, size_t len, double size[2]) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)len, false);
+    CGImageSourceRef source = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
+    CFDictionaryRef properties = source ? CGImageSourceCopyPropertiesAtIndex(source, 0, NULL) : NULL;
+    bool ok = false;
+    if (properties) {
+        CFNumberRef width = CFDictionaryGetValue(properties, kCGImagePropertyPixelWidth);
+        CFNumberRef height = CFDictionaryGetValue(properties, kCGImagePropertyPixelHeight);
+        ok = width && height && CFNumberGetValue(width, kCFNumberDoubleType, &size[0]) &&
+             CFNumberGetValue(height, kCFNumberDoubleType, &size[1]) && size[0] > 0 && size[1] > 0;
+        CFRelease(properties);
+    }
+    if (source) CFRelease(source);
+    if (url) CFRelease(url);
+    return ok;
+}
+
+// __mc_probe_image(path): [width, height] in stored pixels, from the header of the file.
+NATIVE(mc_probe_image) {
+    (void)self, (void)argc;
+    size_t len;
+    const char *path = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!path) return JS_EXCEPTION;
+    double size[2];
+    JSValue result = image_size(path, len, size) ? number_array(ctx, size, 2)
+                                                 : JS_ThrowPlainError(ctx, "Cannot read the image \"%s\"", path);
+    JS_FreeCString(ctx, path);
+    return result;
+}
+
+typedef struct {
+    const uint8_t *p, *end;
+} Span;
+
+static uint64_t get_be(const uint8_t *p, int size) {
+    uint64_t v = 0;
+    for (int i = 0; i < size; i++) v = v << 8 | p[i];
+    return v;
+}
+
+#define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+
+// Takes the next MP4 box off `s`.
+static bool next_box(Span *s, uint32_t *type, Span *body) {
+    const size_t left = (size_t)(s->end - s->p);
+    if (left < 8) return false;
+    uint64_t size = get_be(s->p, 4), header = 8;
+    *type = (uint32_t)get_be(s->p + 4, 4);
+    if (size == 1 && left >= 16) {
+        size = get_be(s->p + 8, 8);
+        header = 16;
+    } else if (size == 0) {
+        size = left;
+    }
+    if (size < header || size > left) return false;
+    *body = (Span){s->p + header, s->p + size};
+    s->p += size;
+    return true;
+}
+
+static bool find_box(Span in, uint32_t wanted, Span *body) {
+    uint32_t type;
+    while (next_box(&in, &type, body)) {
+        if (type == wanted) return true;
+    }
+    return false;
+}
+
+// Reads the `moov` box, which holds everything but the samples.
+static bool read_moov(const char *path, Buf *moov) {
+    enum { MAX_MOOV = 256 << 20 };
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    uint8_t head[16];
+    bool found = false;
+    while (!found && fread(head, 1, 8, file) == 8) {
+        uint64_t size = get_be(head, 4), header = 8;
+        if (size == 1) {
+            if (fread(head + 8, 1, 8, file) != 8) break;
+            size = get_be(head + 8, 8);
+            header = 16;
+        }
+        // A size of 0 means up to the end of the file: only ever the samples.
+        if (size < header || size - header > INT64_MAX) break;
+        size -= header;
+        if (get_be(head + 4, 4) != FOURCC('m', 'o', 'o', 'v')) {
+            if (fseeko(file, (off_t)size, SEEK_CUR) != 0) break;
+            continue;
+        }
+        if (size == 0 || size > MAX_MOOV || !buf_reserve(moov, (size_t)size)) break;
+        moov->len = fread(moov->data, 1, (size_t)size, file);
+        found = moov->len == size;
+        break;
+    }
+    fclose(file);
+    return found;
+}
+
+// __mc_probe_video(path): [width, height, seconds, has sound] from the header of an MP4 or QuickTime
+// file, with 0 for a size or length that it does not tell. Undefined when the file is something else.
+NATIVE(mc_probe_video) {
+    (void)self, (void)argc;
+    const char *path = JS_ToCString(ctx, argv[0]);
+    if (!path) return JS_EXCEPTION;
+    Buf moov = {0};
+    const bool found = read_moov(path, &moov);
+    JS_FreeCString(ctx, path);
+    if (!found) {
+        free(moov.data);
+        return JS_UNDEFINED;
+    }
+    double info[4] = {0};
+    Span boxes = {moov.data, moov.data + moov.len}, body;
+    uint32_t type;
+    while (next_box(&boxes, &type, &body)) {
+        const size_t len = (size_t)(body.end - body.p);
+        if (type == FOURCC('m', 'v', 'h', 'd') && len >= 32) {
+            const bool wide = body.p[0] == 1;
+            const uint64_t scale = get_be(body.p + (wide ? 20 : 12), 4), length = get_be(body.p + (wide ? 24 : 16), wide ? 8 : 4);
+            // All ones: unknown.
+            if (scale > 0 && length != (wide ? UINT64_MAX : UINT32_MAX)) info[2] = (double)length / (double)scale;
+        } else if (type == FOURCC('t', 'r', 'a', 'k')) {
+            Span header, media, handler;
+            if (!find_box(body, FOURCC('m', 'd', 'i', 'a'), &media) ||
+                !find_box(media, FOURCC('h', 'd', 'l', 'r'), &handler) || handler.end - handler.p < 12) {
+                continue;
+            }
+            const uint32_t kind = (uint32_t)get_be(handler.p + 8, 4);
+            if (kind == FOURCC('s', 'o', 'u', 'n')) info[3] = 1;
+            if (kind != FOURCC('v', 'i', 'd', 'e') || info[0] > 0 ||
+                !find_box(body, FOURCC('t', 'k', 'h', 'd'), &header) || header.end - header.p < 84) {
+                continue;
+            }
+            const size_t at = header.p[0] == 1 ? 88 : 76; // 16.16 fixed point
+            if ((size_t)(header.end - header.p) < at + 8) continue;
+            info[0] = (double)get_be(header.p + at, 4) / 65536;
+            info[1] = (double)get_be(header.p + at + 4, 4) / 65536;
+        }
+    }
+    free(moov.data);
+    return number_array(ctx, info, 4);
 }
 
 // ---- Fonts -----------------------------------------------------------------
@@ -518,7 +707,7 @@ NATIVE(mc_measure_text) {
     size_t len;
     const char *text = JS_ToCStringLen(ctx, &len, argv[0]);
     if (!text) return JS_EXCEPTION;
-    int face = find_face(b, to_uint(v[0], FAMILY_COUNT - 1), v[1] != 0, to_uint(v[2], 1000));
+    int face = find_face(b, to_uint(v[0], UINT8_MAX), v[1] != 0, to_uint(v[2], 1000));
     bool ok = b->faces[face].font && advance_of(b, face, v[3], text, len, &width);
     JS_FreeCString(ctx, text);
     if (!ok) return JS_ThrowInternalError(ctx, "Could not measure text");
@@ -531,16 +720,34 @@ NATIVE(mc_font_metrics) {
     Bridge *b = JS_GetContextOpaque(ctx);
     double v[3];
     if (!read_numbers(ctx, argv, 3, v)) return JS_EXCEPTION;
-    CTFontRef font = b->faces[find_face(b, to_uint(v[0], FAMILY_COUNT - 1), v[1] != 0, to_uint(v[2], 1000))].font;
+    CTFontRef font = b->faces[find_face(b, to_uint(v[0], UINT8_MAX), v[1] != 0, to_uint(v[2], 1000))].font;
     if (!font) return JS_ThrowInternalError(ctx, "No font is available");
-    JSValue result = JS_NewArray(ctx);
-    if (JS_IsException(result)) return result;
-    if (JS_SetPropertyUint32(ctx, result, 0, JS_NewFloat64(ctx, CTFontGetAscent(font) / MEASURE_SIZE)) < 0 ||
-        JS_SetPropertyUint32(ctx, result, 1, JS_NewFloat64(ctx, CTFontGetDescent(font) / MEASURE_SIZE)) < 0) {
-        JS_FreeValue(ctx, result);
-        return JS_EXCEPTION;
+    const double metrics[2] = {CTFontGetAscent(font) / MEASURE_SIZE, CTFontGetDescent(font) / MEASURE_SIZE};
+    return number_array(ctx, metrics, 2);
+}
+
+// __mc_find_family(name): id of the custom font with that family, full or PostScript name, or -1.
+NATIVE(mc_find_family) {
+    (void)self, (void)argc;
+    Bridge *b = JS_GetContextOpaque(ctx);
+    size_t len;
+    const char *text = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!text) return JS_EXCEPTION;
+    CFStringRef wanted = CFStringCreateWithBytes(NULL, (const UInt8 *)text, (CFIndex)len, kCFStringEncodingUTF8, false);
+    JS_FreeCString(ctx, text);
+    int family = -1;
+    const CFStringRef keys[] = {kCTFontFamilyNameKey, kCTFontFullNameKey, kCTFontPostScriptNameKey};
+    for (int k = 0; wanted && family < 0 && k < 3; k++) {
+        for (int i = 0; family < 0 && i < b->face_count; i++) {
+            if (b->faces[i].family < FIRST_CUSTOM_FAMILY) continue;
+            CFStringRef name = CTFontCopyName(b->faces[i].font, keys[k]);
+            if (!name) continue;
+            if (CFStringCompare(name, wanted, kCFCompareCaseInsensitive) == kCFCompareEqualTo) family = b->faces[i].family;
+            CFRelease(name);
+        }
     }
-    return result;
+    if (wanted) CFRelease(wanted);
+    return JS_NewInt32(ctx, family);
 }
 
 // ---- Setup -----------------------------------------------------------------
@@ -606,6 +813,8 @@ static bool install_globals(Bridge *b) {
               add_command(ctx, native, "popClip", native_fixed, 0, 13) &&
               add_command(ctx, native, "pushBlur", native_fixed, 1, 14) &&
               add_command(ctx, native, "popBlur", native_fixed, 0, 15) &&
+              add_command(ctx, native, "drawImage", native_media, 8, 16) &&
+              add_command(ctx, native, "drawVideo", native_media, 9, 17) &&
               add_function(ctx, console, "log", console_log, 0) &&
               add_function(ctx, console, "info", console_log, 0) &&
               add_function(ctx, console, "debug", console_log, 0) &&
@@ -613,6 +822,9 @@ static bool install_globals(Bridge *b) {
               add_function(ctx, console, "error", console_log, 0) &&
               add_function(ctx, global, "__mc_measure_text", mc_measure_text, 5) &&
               add_function(ctx, global, "__mc_font_metrics", mc_font_metrics, 3) &&
+              add_function(ctx, global, "__mc_find_family", mc_find_family, 1) &&
+              add_function(ctx, global, "__mc_probe_image", mc_probe_image, 1) &&
+              add_function(ctx, global, "__mc_probe_video", mc_probe_video, 1) &&
               JS_SetPropertyStr(ctx, global, "__mcNative", JS_DupValue(ctx, native)) >= 0 &&
               JS_SetPropertyStr(ctx, global, "console", JS_DupValue(ctx, console)) >= 0;
     JS_FreeValue(ctx, console);
@@ -651,9 +863,10 @@ static bool drain_jobs(Bridge *b) {
 static void free_host(Bridge *b) {
     JS_FreeValue(b->ctx, b->list);
     JS_FreeValue(b->ctx, b->describe);
+    JS_FreeValue(b->ctx, b->audio_clips);
     JS_FreeValue(b->ctx, b->render);
     JS_FreeValue(b->ctx, b->reset);
-    b->list = b->describe = b->render = b->reset = JS_UNDEFINED;
+    b->list = b->describe = b->audio_clips = b->render = b->reset = JS_UNDEFINED;
 }
 
 static bool has_bundle(Bridge *b) {
@@ -678,7 +891,7 @@ static int64_t copy_out(Bridge *b, const void *data, size_t len, uint8_t *out, s
 uint64_t mc_new(void) {
     Bridge *b = calloc(1, sizeof *b);
     if (!b) return 0;
-    b->list = b->describe = b->render = b->reset = JS_UNDEFINED;
+    b->list = b->describe = b->audio_clips = b->render = b->reset = JS_UNDEFINED;
     b->rt = JS_NewRuntime();
     if (b->rt) {
         enter_thread(b);
@@ -718,10 +931,6 @@ int32_t mc_register_font(uint64_t handle, uint8_t family_id, uint16_t weight, ui
     Bridge *b = bridge_of(handle);
     if (!b) return -1;
     b->error.len = 0;
-    if (family_id >= FAMILY_COUNT) {
-        set_error(b, "Unknown font family");
-        return -1;
-    }
     if (!ttf_ptr || ttf_len == 0 || ttf_len > INT32_MAX) {
         set_error(b, "Not a TrueType or OpenType font");
         return -1;
@@ -812,12 +1021,13 @@ int32_t mc_load_bundle(uint64_t handle, const uint8_t *code_ptr, size_t code_len
         if (JS_IsObject(host)) {
             b->list = JS_GetPropertyStr(ctx, host, "list");
             b->describe = JS_GetPropertyStr(ctx, host, "describe");
+            b->audio_clips = JS_GetPropertyStr(ctx, host, "audioClips");
             b->render = JS_GetPropertyStr(ctx, host, "render");
             b->reset = JS_GetPropertyStr(ctx, host, "reset");
         }
         JS_FreeValue(ctx, host);
-        if (!JS_IsFunction(ctx, b->list) || !JS_IsFunction(ctx, b->describe) || !JS_IsFunction(ctx, b->render) ||
-            !JS_IsFunction(ctx, b->reset)) {
+        if (!JS_IsFunction(ctx, b->list) || !JS_IsFunction(ctx, b->describe) ||
+            !JS_IsFunction(ctx, b->audio_clips) || !JS_IsFunction(ctx, b->render) || !JS_IsFunction(ctx, b->reset)) {
             free_host(b);
             set_error(b, "Not a Motion Canvas bundle: build it with js/mc/bundle.mjs from a project file");
             ok = false;
@@ -827,13 +1037,8 @@ int32_t mc_load_bundle(uint64_t handle, const uint8_t *code_ptr, size_t code_len
     return ok ? 0 : -1;
 }
 
-static int64_t compositions(uint64_t handle, bool play, uint8_t *out_ptr, size_t out_len) {
-    Bridge *b = bridge_of(handle);
-    if (!b) return -1;
-    enter_thread(b);
-    b->error.len = 0;
-    if (!has_bundle(b)) return -1;
-    JSValue json = JS_Call(b->ctx, play ? b->list : b->describe, JS_UNDEFINED, 0, NULL);
+// Copies out the JSON that a host function returned; takes ownership of it.
+static int64_t copy_json(Bridge *b, JSValue json, uint8_t *out_ptr, size_t out_len) {
     size_t len;
     const char *text = JS_IsException(json) ? NULL : JS_ToCStringLen(b->ctx, &len, json);
     int64_t written = -1;
@@ -847,12 +1052,35 @@ static int64_t compositions(uint64_t handle, bool play, uint8_t *out_ptr, size_t
     return written;
 }
 
+static int64_t compositions(uint64_t handle, bool play, uint8_t *out_ptr, size_t out_len) {
+    Bridge *b = bridge_of(handle);
+    if (!b) return -1;
+    enter_thread(b);
+    b->error.len = 0;
+    if (!has_bundle(b)) return -1;
+    return copy_json(b, JS_Call(b->ctx, play ? b->list : b->describe, JS_UNDEFINED, 0, NULL), out_ptr, out_len);
+}
+
 int64_t mc_list_compositions(uint64_t handle, uint8_t *out_ptr, size_t out_len) {
     return compositions(handle, true, out_ptr, out_len);
 }
 
 int64_t mc_describe(uint64_t handle, uint8_t *out_ptr, size_t out_len) {
     return compositions(handle, false, out_ptr, out_len);
+}
+
+int64_t mc_list_audio_clips(uint64_t handle, const uint8_t *comp_id_ptr, size_t comp_id_len, uint8_t *out_ptr,
+                            size_t out_len) {
+    Bridge *b = bridge_of(handle);
+    if (!b) return -1;
+    enter_thread(b);
+    b->error.len = 0;
+    if (!has_bundle(b)) return -1;
+    JSValue id = JS_NewStringLen(b->ctx, comp_id_len ? (const char *)comp_id_ptr : "", comp_id_len);
+    JSValue json = JS_IsException(id) ? JS_EXCEPTION
+                                      : JS_Call(b->ctx, b->audio_clips, JS_UNDEFINED, 1, (JSValueConst *)&id);
+    JS_FreeValue(b->ctx, id);
+    return copy_json(b, json, out_ptr, out_len);
 }
 
 int64_t mc_render_frame(uint64_t handle, const uint8_t *comp_id_ptr, size_t comp_id_len, int32_t frame,

@@ -26,11 +26,12 @@ Tests bundle TypeScript with `bun`, so it has to be on `PATH`. Build the binary 
 |---|---|
 | `main.blood` | Arguments, commands and their `--help` |
 | `src/guide.blood` | Text of `hgb guide` |
-| `src/native.blood`, `src/paint.blood`, `src/pipeline.blood` | C services, fonts and painting, render threads |
+| `src/native.blood`, `src/paint.blood`, `src/pipeline.blood` | C services, fonts and painting, render threads and sound |
+| `src/media.blood`, `src/font_info.blood` | Loading images and video frames for a draw list; names and weights of `--font` files |
 | `pkg/scene_layout/` | `SIR1` decoder, flexbox and text layout (Remotion) |
 | `pkg/raster/` | `DLR1` decoder, SIMD rasterizer, fonts, PNG, SSIM |
-| `csrc/` | C bridges to QuickJS-NG, and the video encoder |
-| `js/`, `js/mc/` | Remotion shim, Motion Canvas runtime, and their bundlers |
+| `csrc/` | C bridges to QuickJS-NG, the video encoder with its audio mixer, and the video decoder |
+| `js/`, `js/mc/` | Remotion shim (with media, SVG and fonts), Motion Canvas runtime, and their bundlers |
 | `examples/`, `js/fixtures/` | Example compositions with reference frames, test projects |
 | `docs/` | Binary formats and C interfaces |
 | `bench.mjs` | Interleaved benchmark against Remotion; writes `out/benchmark_comparison.json` |
@@ -42,6 +43,7 @@ Tests bundle TypeScript with `bun`, so it has to be on `PATH`. Build the binary 
 - When a flag, default, supported feature or error message changes, update `src/guide.blood`, the `--help` text in `main.blood` and `README.md` with it.
 - `VERSION` in `main.blood` has to match `package.blood`; a test checks it.
 - hgb runs from any folder. Files it needs at run time go through `AssetRoots` (`src/native.blood`) and into `scripts/package-release.sh`.
+- Never raise `MAX_BITRATE_BPS` (100 Mbps) or `MAX_QUALITY` (0.90) in `src/native.blood`: extreme rates can panic macOS inside the hardware encoder.
 - `hgb verify` and its test pick up every `examples/baseline/frames/<composition>/frame-<NNNN>.png`; the test expects 17.
 - Benchmark numbers in `README.md` come only from `bun bench.mjs` on compositions in `examples/`: medians with their range, file sizes and settings included.
 - Don't commit `out/`, `node_modules/`, `.blood/`, videos or `.env` files, and keep machine-specific paths out of the repository.

@@ -1,0 +1,91 @@
+namespace raster
+
+// What bounds a rasterizer's memory. Work larger than a limit is done in bands or tiles, so buffers
+// don't follow the size of blurs, zooms or off-screen content.
+
+/// Floats in one plane of blur or coverage cells: 6 MB.
+priv const MAX_CELLS: u64 = 1572864u64
+/// Bytes of a text silhouette built at once.
+priv const MAX_SILHOUETTE: u64 = 2097152u64
+/// Bytes of blurred masks kept in one cache.
+priv const MAX_MASK_BYTES: u64 = 8388608u64
+/// Smallest limit for the pixels of one layer surface; see `layer_limit`.
+priv const MIN_LAYER_PIXELS: u64 = 1048576u64
+
+/// Pixels a layer surface may have on a canvas of `n` pixels. A canvas turned by 45 degrees needs
+/// 2.2 times its own size.
+priv fn layer_limit(n: u64) -> u64 { std.num.max(n * 9u64 / 4u64, MIN_LAYER_PIXELS) }
+
+/// Buffers of cached masks, recycled oldest first. One whose slot was given up is empty.
+priv struct MaskCache { data: Vec<Vec<u8>>, next: u64 }
+
+priv fn new_mask_cache() -> MaskCache { MaskCache { data: Vec.new<Vec<u8>>(), next: 0u64 } }
+
+priv fn MaskCache.bytes(c: MaskCache) -> u64 {
+    let n = 0u64
+    for d in c.data { n = n + d.cap() }
+    n
+}
+
+/// An empty buffer with room for `n` bytes, in one of at most `slots` slots. Its index is the number
+/// of slots so far when it is a new one.
+priv fn claim_mask(mut c: MaskCache, n: u64, slots: u64) -> u64 {
+    let count = c.data.len()
+    if count == 0u64 || (count < slots && c.bytes() + n <= MAX_MASK_BYTES) {
+        c.data.push(Vec.with_capacity<u8>(n))
+        return count
+    }
+    let slot = c.next % count
+    c.next = slot + 1u64
+    // The best fit among the oldest masks, so that masks of many sizes don't allocate again and again.
+    let best = slot
+    for i in 0u64..std.num.min(count, 16u64) {
+        let j = (slot + i) % count
+        let (have, now) = (c.data[j].cap(), c.data[best].cap())
+        if have >= n && (now < n || have < now) { best = j }
+    }
+    if best != slot {
+        let d = std.mem.take(mut c.data[best])
+        c.data[best] = std.mem.replace(mut c.data[slot], move d)
+        c.data[best].clear()
+    }
+    c.data[slot].clear()
+    if c.data[slot].cap() >= n { return slot }
+    c.data[slot] = Vec.new<u8>()
+    for i in 1u64..count {
+        if c.bytes() + n <= MAX_MASK_BYTES { break }
+        c.data[(slot + i) % count] = Vec.new<u8>()
+    }
+    c.data[slot] = Vec.with_capacity<u8>(n)
+    slot
+}
+
+/// Rows `c0..c1` of a grid of cells, and the rows `from..to` that a blur has to look at for them.
+@derive(Copy)
+priv struct Band { c0: u64, c1: u64, from: u64, to: u64 }
+
+/// The band that starts at row `c0` of `h` rows with `n` floats each, of which one more on either
+/// side comes out right.
+priv fn next_band(c0: u64, n: u64, h: u64, pad: u64) -> Band {
+    if n * h <= MAX_CELLS { return Band { c0, c1: h, from: 0u64, to: h } }
+    let around = pad + 1u64
+    let rows = std.num.max(MAX_CELLS / n, 2u64 * around + 16u64) - 2u64 * around
+    let c1 = std.num.min(c0 + rows, h)
+    Band { c0, c1, from: std.num.max(c0, around) - around, to: std.num.min(c1 + around, h) }
+}
+
+/// Makes `v` at least `n` long. The old storage goes first, so both never exist at once.
+priv fn grow_floats(mut v: Vec<f32>, n: u64) {
+    if v.len() >= n { return }
+    v = Vec.new<f32>()
+    v = Vec.filled<f32>(n, 0.0)
+}
+
+/// Bytes held in reusable buffers right now: layers, blur planes, masks and glyphs. Fonts and
+/// registered images aren't counted.
+pub fn Rasterizer.scratch_bytes(r: Rasterizer) -> u64 {
+    let n = r.shadow_data.bytes() + r.vec.glow_data.bytes() + r.vec.text.cap() + r.vec.mask.cap() + r.row.cap() + r.col.cap() + r.mask.cap() + r.atlas.coverage.cap()
+    for s in r.pool { n = n + s.pixels.cap() }
+    let floats = r.vec.a.cap() + r.vec.b.cap() + r.vec.cells.cap() + r.vec.sum.cap() + r.vec.low4.cap() + r.vec.geom.accum.cap() + r.atlas.geom.accum.cap() + r.atlas.accum.cap()
+    n + floats * 4u64
+}

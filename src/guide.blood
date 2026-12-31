@@ -17,9 +17,9 @@ priv struct GuideIndex { topics: Vec<GuideEntry> }
 pub fn guide_topics() -> Vec<GuideTopic> {
     [
         GuideTopic { topic: "overview", summary: "Quickstart, everyday workflow and key flags", body: GUIDE_OVERVIEW.clone() },
-        GuideTopic { topic: "remotion", summary: "Supported Remotion APIs and CSS, bundled fonts, static holds, verify", body: GUIDE_REMOTION.clone() },
-        GuideTopic { topic: "motion-canvas", summary: "Supported nodes, signals and generators, .meta files, audio, --vfr-holds, limitations", body: GUIDE_MOTION_CANVAS.clone() },
-        GuideTopic { topic: "cli", summary: "Every command and flag, defaults, bitrate cap, font resolution, exit codes", body: GUIDE_CLI.clone() },
+        GuideTopic { topic: "remotion", summary: "Supported Remotion APIs, CSS, images, video, SVG, sound and fonts; holds, verify", body: GUIDE_REMOTION.clone() },
+        GuideTopic { topic: "motion-canvas", summary: "Supported nodes, signals and generators, .meta files, media, fonts, holds, limitations", body: GUIDE_MOTION_CANVAS.clone() },
+        GuideTopic { topic: "cli", summary: "Every command and flag, defaults, codecs and quality, font resolution, exit codes", body: GUIDE_CLI.clone() },
         GuideTopic { topic: "architecture", summary: "SIR1 and DLR1 pipelines, threads, package layout", body: GUIDE_ARCHITECTURE.clone() },
         GuideTopic { topic: "troubleshooting", summary: "Common errors and their fixes", body: GUIDE_TROUBLESHOOTING.clone() },
     ]
@@ -78,14 +78,18 @@ Workflow:
   4. hgb verify ENTRY                     SSIM against reference PNGs
 
 Key flags:
+  --codec hevc       HEVC instead of H.264; at its default quality, flat graphics get much smaller
+  --quality Q        0.01 to 0.90: constant quality instead of a bitrate
   --bitrate BPS      default 8000000, at most 100000000; lower it for smaller files
   --vfr-holds        store still stretches as long frames: faster and smaller
-  --audio PATH       replace the sound track; --no-audio drops it
+  --audio PATH       replace the project's sound; --no-audio drops it
   --props JSON       Remotion input props
   --engine NAME      remotion or motion-canvas, when detection is wrong
 
 Good to know:
-  - Remotion text is always Inter. A subset of CSS works, inline styles only.
+  - Local images, MP4 videos and sound files work in both engines; remote URLs do not.
+  - Text is Inter unless you load a font: loadFont() in Remotion, --font in Motion Canvas.
+  - Remotion: a subset of CSS works, inline styles only.
   - Motion Canvas: view.fill(...) sets a scene's background, over the one in project.meta.
   - Most unsupported features stop with an error rather than draw something else.
 
@@ -102,19 +106,38 @@ follow from useCurrentFrame() and props alone.
 ## APIs
   remotion           registerRoot, Composition, Folder, Sequence, AbsoluteFill, useCurrentFrame,
                      useVideoConfig, getInputProps, interpolate, spring, measureSpring, Easing,
-                     staticFile
-  @remotion/fonts    loadFont (does nothing: the fonts are built in, see below)
+                     staticFile, Img, Video, OffthreadVideo, Audio
+  @remotion/fonts    loadFont (local .ttf files, see Fonts)
   Composition        defaultProps and calculateMetadata (may be async; no timers or network)
   Sequence           from, durationInFrames, trimBefore, freeze (a frame), hidden, layout="none",
                      width, height; not loop or playbackRate
   react              function and class components, context, fragments, memo, forwardRef, Children,
                      useMemo, useCallback, useRef; useState keeps its initial value
-  Not there          Series, Loop, Still, Img, Video, Audio, random, interpolateColors, delayRender,
+  Not there          Series, Loop, Still, random, interpolateColors, delayRender,
                      other @remotion/* packages; state updates fail and effects never run
 
 ## Elements
 div span p h1-h6 strong b label section article header footer main aside nav figure figcaption
-address. No img, svg, canvas or video; no className, stylesheets or CSS/asset imports.
+address img svg. No canvas, video or audio tags (use the components below); no className,
+stylesheets or CSS imports.
+
+## Images, video and sound
+Files are local: staticFile("a.png") is public/a.png of your project, and `import a from "./a.png"`
+works too. http(s) URLs stop with an error.
+  Img, <img>              PNG, JPEG, WebP, BMP. EXIF orientation is ignored: rotate photos first.
+  Video, OffthreadVideo   H.264 or HEVC in MP4 or MOV, decoded by macOS; not fragmented MP4
+  Audio                   WAV, MP3, M4A, or the sound of an MP4; mono or stereo
+  Props of the last three startFrom/trimBefore, endAt/trimAfter, volume (number or function of the
+                          frame), loop, playbackRate, muted
+  objectFit               fill, contain, cover, none; centered. borderRadius clips the picture.
+Everything that sounds is mixed into one AAC track. What plays at a playbackRate other than 1 is
+silent, with a note on stderr. --audio replaces the whole mix, --no-audio drops it.
+
+## Inline SVG
+  Shapes      svg (viewBox, width, height), g, path, rect, circle, ellipse, line, polyline, polygon
+  Attributes  fill, stroke, strokeWidth, strokeLinecap, strokeLinejoin, strokeDasharray,
+              strokeDashoffset, fillRule, opacity, fillOpacity, strokeOpacity, transform, currentColor
+  Refused     gradients and patterns, text, use, image, filter, mask, clipPath, markers, className
 
 ## CSS (inline styles)
   Layout       display block|flex|inline-block|none; position relative|absolute; inset, top...;
@@ -124,23 +147,25 @@ address. No img, svg, canvas or video; no className, stylesheets or CSS/asset im
   Paint        color, backgroundColor, linear-gradient (2 to 8 stops), one solid border on all sides,
                one borderRadius, one boxShadow (no inset), opacity
   Transform    translate, scale, rotate, skewX, skewY, matrix; 2D, around the center
-  Text         fontSize, fontWeight, lineHeight; wraps at words
+  Text         fontFamily, fontSize, fontWeight, fontStyle, lineHeight; wraps at words
   Units        px em rem vw vh
   Not there    textAlign other than left, letterSpacing, overflow hidden, zIndex, filter, alignSelf,
-               minWidth/minHeight, fontStyle italic, transformOrigin, grid, dashed borders
+               minWidth/minHeight, objectPosition, transformOrigin, grid, dashed borders
 Anything else stops with `Unsupported style <property>: <value>`.
 Centered text: put it in a flex box with justifyContent center.
 
 ## Fonts
-Text is always Inter; fontFamily is accepted and ignored. Weights below 500 use Regular, 500 to 699
-SemiBold, 700 and up ExtraBold. The files come with hgb; --fonts-dir replaces them.
+Text is Inter unless fontFamily names a font that you loaded. Load it at the top level of a module:
+  loadFont({ family: "Brand", url: staticFile("Brand-Bold.ttf"), weight: "700" })
+style: "italic" and a weight range such as "100 900" for a variable font work too. The closest weight
+is used; nothing is slanted or thickened to imitate a missing one. Other names in a fontFamily list
+are skipped, and @remotion/google-fonts is not there: download the files.
+For Inter, weights below 500 use Regular, 500 to 699 SemiBold, 700 and up ExtraBold. The files come
+with hgb; --fonts-dir replaces them.
 
 ## Static holds
 Consecutive frames whose scenes are byte-for-byte the same are painted once. The summary shows it:
 `150 frames ..., 86 painted, 64 held`. --vfr-holds also skips encoding the held ones again.
-
-## Sound
-<Audio> is not supported. Add a mono or stereo track with --audio track.mp3.
 
 ## verify
 `hgb verify examples/src/index.ts` paints 17 keyframes of HelloMotion (4), SlidesCaptions (5) and
@@ -165,7 +190,7 @@ named after `name` (or the file), and every scene is one named after its file.
   hgb render js/fixtures/mc/project.ts mc-fixture -o out/mc.mp4 --vfr-holds
 
 ## Nodes
-  Node Layout Rect Circle Line Path Txt, plus Gradient, blur() and Matrix
+  Node Layout Rect Circle Line Path Txt Img Video, plus Gradient, blur() and Matrix
   Layout     flex rows and columns with gap, padding, margin, grow, shrink; no wrap
   Paint      fill, stroke, lineWidth, lineDash, lineCap, lineJoin, arrows, start/end, shadows,
              opacity, zIndex, clip, radius (one per box: the largest corner), filters={[blur(8)]}
@@ -194,9 +219,17 @@ view.fill('#101820') fills the frame of a scene with a color or a Gradient, and 
 painted over `background` of project.meta, which shows in scenes without a fill. Without either the
 frame is black.
 
+## Images and video
+  import pic from './pic.png'; import clip from './clip.mp4';
+  <Img src={pic} width={400} />     PNG, JPEG, WebP, BMP; EXIF orientation is ignored
+  <Video ref={v} src={clip} />      then v().play(), pause(), seek(s); loop, playbackRate, volume
+Files are local; remote URLs stop with an error. Videos are H.264 or HEVC in MP4 or MOV.
+
 ## Audio
-makeProject({audio}) is encoded as AAC, shifted by audioOffset, and cut or padded to the video.
-Single scenes have none. --audio PATH replaces it, --no-audio drops it. Mono or stereo only.
+makeProject({audio}), shifted by audioOffset, and the sound of every playing <Video> are mixed into
+one AAC track, cut or padded to the video. Single scenes have only the sound of their videos.
+A video whose playbackRate is not 1 is silent. --audio PATH replaces the mix and starts with the
+first frame; --no-audio drops it. Mono or stereo files only.
 
 ## Holds
 --vfr-holds stores a still stretch as long samples (up to 60 frames each) instead of encoding each
@@ -206,9 +239,13 @@ frame. Best for slides and narration. Leave it off if an editor needs a constant
 Families map to three: names with mono, menlo, courier or consolas are JetBrains Mono (Courier New
 if it is not installed); stix, katex, georgia, times, cambria or serif are STIX Two Text; the rest is
 Inter, or the TTF given with --sans-font.
+Your own fonts: give each file with --font, and use the font's own name as fontFamily:
+  hgb render project.ts my-video --font fonts/Brand-Regular.ttf --font fonts/Brand-Bold.ttf -o v.mp4
+  <Txt fontFamily={'Brand'} fontWeight={700} text={'Hello'} />
+Weight and style come from the file. A variable font gets every hundred that it has.
 
 ## Limitations
-  - No Img, Video, Code, Latex, SVG or Camera nodes, and no scene transitions.
+  - No Code, Latex, SVG or Camera nodes, and no scene transitions.
   - No gradients on lines, text or partial circles; no conical gradients; no flex wrap.
   - No shaders, composite operations or smoothCorners. blur is the only filter.
   - Property names that hgb does not know are ignored.
@@ -240,15 +277,19 @@ priv const GUIDE_CLI: str = r#"# Commands and flags
   --props JSON        Remotion input props, an object (default: the composition's defaultProps)
   --fonts-dir DIR     folder with the three Inter files (default: the ones that come with hgb)
   --sans-font PATH    Motion Canvas sans-serif TTF (default: the Inter that comes with hgb)
+  --font PATH         TTF for Motion Canvas text that names it in fontFamily; may be repeated.
+                      Remotion projects use loadFont() instead
 
 ## render, still
   -o PATH             output file, required; its folder is created
 
 ## render
-  --bitrate BPS       1 to 100000000 (default 8000000)
+  --codec NAME        h264 or hevc (default h264)
+  --bitrate BPS       1 to 100000000 (default 8000000 for h264)
+  --quality Q         0.01 to 0.90, instead of --bitrate (default 0.65 for hevc without --bitrate)
   --threads N         painting threads, 1 to 64 (default 2; the encoder is the usual bottleneck)
   --vfr-holds         store still stretches as long frames (default off: constant frame rate)
-  --audio PATH        sound track (default: the project's own)
+  --audio PATH        a sound file instead of all sound of the project, from the first frame on
   --no-audio          no sound track; wins over --audio
 
 ## verify
@@ -258,9 +299,12 @@ priv const GUIDE_CLI: str = r#"# Commands and flags
 ## guide
   --json              list: {"topics":[{"topic","summary"}]}; topic: {"topic","summary","body"}
 
-## Bitrate cap
-More than 100 Mbps is refused: extreme values can panic macOS inside the hardware encoder.
-The bitrate is a target that flat pictures stay below. At most, a file has about
+## Codec, bitrate and quality
+--quality keeps the look and lets the size follow the content; 0.5 to 0.7 suits most videos.
+--bitrate aims for a size instead. HEVC pays off with --quality: at a bitrate, it makes flat
+graphics larger than H.264 does. H.264 plays on more devices and in more browsers.
+More than 100 Mbps, and a quality above 0.90, are refused: extreme rates can panic macOS inside the
+hardware encoder. The bitrate is a target that flat pictures stay below. At most, a file has about
 bitrate / 8000000 MB per second: 60 MB per minute by default.
 
 ## Bundler and fonts
@@ -304,29 +348,39 @@ priv const GUIDE_ARCHITECTURE: str = r#"# Architecture
   |  pkg/raster: Blood SIMD rasterizer, N threads |
   +-----------------------------------------------+
        v
-  VideoToolbox H.264 + AudioToolbox AAC + MP4 muxer (csrc/video_enc.c)
+  VideoToolbox H.264 or HEVC + AudioToolbox mixer and AAC + MP4 muxer (csrc/video_enc.c)
 
 ## SIR1 and DLR1
 Little-endian binary formats with a 20-byte header (magic, version, size, count).
   SIR1   nodes with resolved styles, parents first; Blood does the layout
-  DLR1   rects, circles, paths, text runs, gradients, layers, clips and blurs in canvas pixels
+  DLR1   rects, circles, paths, text runs, gradients, images, video frames, layers, clips and blurs
+         in canvas pixels; an inline SVG is a DLR1 list inside a SIR1 node
 Equal pictures give equal bytes, so a held frame is found by comparing buffers and never painted.
 
 ## Threads
 JS thread -> jobs -> painters (--threads) -> encoder, in frame order. A fixed set of canvases goes
 around, so memory does not grow with the length of the video.
 
+## Media
+Both formats name files by path. Before a painter paints a picture, it reads the images it has not
+seen yet, and decodes the video frames of that moment with VideoToolbox (csrc/video_dec.c). Each
+painter keeps up to 256 MB of images and usually at most 8 open videos. Sound never goes through the
+painters: the JS lists its clips, and the muxer mixes them when it finishes the file.
+
 ## Layout
   main.blood          arguments, commands and their help
-  src/                guide, C services (native), fonts and painting (paint), threads (pipeline)
+  src/                guide, C services (native), fonts and painting (paint), files (media),
+                      threads (pipeline)
   pkg/scene_layout/   SIR1 decoder, flex and text layout
   pkg/raster/         DLR1 decoder, rasterizer, fonts, PNG, SSIM
-  csrc/               C bridges: qjs_bridge (Remotion), mc_bridge (Motion Canvas), video_enc
+  csrc/               C bridges: qjs_bridge (Remotion), mc_bridge (Motion Canvas), video_enc,
+                      video_dec
   js/                 Remotion shim and bundler; js/mc/ is the Motion Canvas runtime
   examples/           Remotion compositions with reference frames
   scripts/            package-release.sh packs the archive that install.sh unpacks
   vendor/quickjs/     QuickJS-NG
-  docs/               CONTRACT.md (SIR1, C bridges), MOTION_CANVAS_CONTRACT.md (DLR1)
+  docs/               CONTRACT.md (SIR1, C bridges), MOTION_CANVAS_CONTRACT.md (DLR1),
+                      V02_CONTRACT.md (media, SVG, fonts, codecs)
 
 ## Working on hgb
   blood check && blood lint && blood test --release
@@ -354,9 +408,13 @@ Errors go to stderr as `hgb: <reason>` with exit code 1.
 ## Unsupported features
   Unsupported style textAlign: "center"
       Outside the CSS subset, see `hgb guide remotion`. Center with a flex box instead.
-  Unsupported element <img>, className is not supported
-      Use text and box elements with inline styles.
-  No matching export ... for import "Img"
+  Unsupported element <canvas>, className is not supported
+      Use the elements in `hgb guide remotion` with inline styles.
+  Gradients and patterns are not supported in <svg>
+      Use a plain fill, or export the drawing as a PNG and show it with <Img>.
+  <Img>: only local files are supported
+      Download the file into public/ and use staticFile(), or import it.
+  No matching export ... for import "Series"
       hgb does not have that API or node, see `hgb guide remotion` or `hgb guide motion-canvas`.
   "@remotion/..." is not supported by the native renderer
       Only remotion, @remotion/fonts, @motion-canvas/core and @motion-canvas/2d are there.
@@ -367,21 +425,32 @@ Errors go to stderr as `hgb: <reason>` with exit code 1.
   Motion Canvas background is black
       Call view.fill('#101820') in every scene, or set `background` in project.meta.
   Text has another font or wraps elsewhere
-      Remotion text is always Inter. Motion Canvas has one sans, one mono and one serif family: give
-      your sans TTF with --sans-font, and install all four JetBrains Mono weights for mono.
+      Without its file, a font becomes Inter. Remotion: loadFont() from @remotion/fonts with a local
+      TTF. Motion Canvas: --font for each file, and the font's own name as fontFamily; install all four
+      JetBrains Mono weights for mono.
+  A photo is on its side
+      EXIF orientation is ignored. Rotate the pixels, for example by exporting it again in Preview.
   Scenes run through without waiting
       waitUntil() reads the scene's .meta file; an event missing there does not wait.
 
+## Sound
+  hgb: note: ... is silent where its playbackRate is not 1
+      Sound cannot be sped up or slowed down. Change the file itself and play it at rate 1.
+  hgb: note: ... has no sound that can be read
+      The rest of the mix is fine; the file is silent, damaged or in a format macOS cannot read.
+
 ## Output
   The MP4 is too large
-      Size follows --bitrate, 8 Mbps by default; flat pictures stay below it. Slides often look
-      fine with --bitrate 2000000, and --vfr-holds shrinks still stretches.
+      Try --codec hevc, which is made for that, or --quality 0.5. Else size follows --bitrate, 8 Mbps
+      by default; slides often look fine with 2000000. --vfr-holds shrinks still stretches.
   --bitrate must be in 1..=100000000
       The cap protects the hardware encoder. The value is in bits per second.
+  --quality must be a number in 0.01..=0.90
+      The same protection: this mode has no limit on the rate of its own.
   An editor or player dislikes the file
       --vfr-holds makes the frame rate variable. Render without it.
   invalid size WxH
-      H.264 needs even sizes from 2 to 16384.
+      Both codecs need even sizes from 2 to 16384.
   audio has 6 channels
       Mix the track down to stereo first.
 

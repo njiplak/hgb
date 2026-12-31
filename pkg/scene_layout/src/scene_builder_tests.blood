@@ -16,6 +16,11 @@ priv fn push_dim(mut b: std.bytes.Bytes, d: Dim) {
 }
 priv fn dim_unit(d: Dim) -> u8 { match d { Dim.Auto => 0, Dim.Px { .. } => 1, Dim.Percent { .. } => 2 } }
 
+priv fn push_blob(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
 /// Writes `SIR1` straight from the field table in docs/CONTRACT.md section 1.
 fn encode_sir(doc: SceneDoc) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
@@ -26,7 +31,9 @@ fn encode_sir(doc: SceneDoc) -> Vec<u8> {
     b.push_u32_le(doc.height)
     b.push_u32_le(doc.nodes.len().to_u32())
     for n in doc.nodes {
-        b.push_byte(match n.kind { NodeKind.Box => 0, NodeKind.Text => 1 })
+        b.push_byte(match n.kind {
+            NodeKind.Box => 0, NodeKind.Text => 1, NodeKind.Image => 2, NodeKind.Video => 3, NodeKind.Svg => 4,
+        })
         b.push_byte(match n.position { Position.Relative => 0, Position.Absolute => 1 })
         b.push_byte(match n.display { Display.Block => 0, Display.Flex => 1, Display.InlineBlock => 2, Display.None => 3 })
         b.push_byte(match n.flex_direction { FlexDirection.Row => 0, FlexDirection.Column => 1 })
@@ -68,7 +75,8 @@ fn encode_sir(doc: SceneDoc) -> Vec<u8> {
         b.push_u32_le(n.text_color)
         push_f32(mut b, n.font_size)
         b.push_u16_le(n.font_weight)
-        b.push_u16_le(0)
+        b.push_byte(n.font_family)
+        b.push_byte(n.font_style)
         push_f32(mut b, n.line_height)
         if !n.grad_stops.is_empty() {
             push_f32(mut b, n.grad_angle)
@@ -84,9 +92,24 @@ fn encode_sir(doc: SceneDoc) -> Vec<u8> {
         if n.transform is .Some(t) {
             for v in [t.m00, t.m01, t.m10, t.m11, t.tx, t.ty] { push_f32(mut b, v) }
         }
-        if n.kind == NodeKind.Text {
-            b.push_u32_le(n.text.len().to_u32())
-            b.push_str(n.text)
+        match n.kind {
+            NodeKind.Box => {},
+            NodeKind.Text => push_blob(mut b, n.text),
+            NodeKind.Image => {
+                b.push_byte(n.object_fit)
+                push_blob(mut b, n.src)
+            },
+            NodeKind.Video => {
+                b.push_byte(n.object_fit)
+                b.push_byte(if n.muted { 1 } else { 0 })
+                push_f32(mut b, n.volume)
+                b.push_u64_le(std.f64.to_bits(n.time_sec))
+                push_blob(mut b, n.src)
+            },
+            NodeKind.Svg => {
+                for v in [n.view_x, n.view_y, n.view_w, n.view_h] { push_f32(mut b, v) }
+                push_blob(mut b, n.dlr_bytes)
+            },
         }
     }
     std.bytes.Bytes.into_vec(move b)
@@ -108,6 +131,8 @@ fn SceneDoc.add(mut d: SceneDoc, parent: i32, move n: SceneNode) -> i32 {
     if n.font_size == 16.0 { n.font_size = d.nodes[p].font_size }
     if n.font_weight == 400 { n.font_weight = d.nodes[p].font_weight }
     if n.line_height == 1.2 { n.line_height = d.nodes[p].line_height }
+    if n.font_family == 0 { n.font_family = d.nodes[p].font_family }
+    if n.font_style == 0 { n.font_style = d.nodes[p].font_style }
     d.nodes.push(move n)
     d.nodes.len().to_i32() - 1
 }

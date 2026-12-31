@@ -89,7 +89,8 @@ priv const EMBOLDEN_DARK: f32 = 0.3
 priv const EMBOLDEN_LIGHT: f32 = 0.42
 
 /// Coverage bytes kept before the glyph cache starts over (sizes that animate add new entries).
-priv const MAX_COVERAGE: u64 = 67108864u64
+/// Text that zooms fills it at any size, while no scene needs much of it at once.
+priv const MAX_COVERAGE: u64 = 12582912u64
 
 /// Builds an atlas from the Regular (400), SemiBold (600) and ExtraBold (800) TTF files.
 pub fn FontAtlas.from_bytes(regular: [u8], semibold: [u8], extrabold: [u8]) -> FontAtlas fails { std.Malformed } {
@@ -682,11 +683,15 @@ priv fn place_run(mut a: FontAtlas, x: f32, y: f32, size: f32, spacing: f32, fac
     a.placed.clear()
     if !(size > 0.0) || !std.f32.is_finite(size) || !std.f32.is_finite(x) || !std.f32.is_finite(y) { return }
     if a.coverage.len() > MAX_COVERAGE {
-        a.glyphs = Map.new<u64, u32>()
-        a.outlines = Map.new<u64, u32>()
+        a.glyphs.clear()
+        a.outlines.clear()
         a.bitmaps.clear()
         a.coverage.clear()
+        // Storage doubles as it grows, so one run of huge letters may have left far too much.
+        if a.coverage.cap() > MAX_COVERAGE * 2u64 { a.coverage = Vec.new<u8>() }
     }
+    if a.accum.cap() > MAX_CELLS { a.accum = Vec.new<f32>() }
+    if a.geom.accum.cap() > MAX_CELLS { a.geom.accum = Vec.new<f32>() }
     let sized = sized_face(mut a, face, size)
     let scale = size / a.faces[sized].metrics.units_per_em
     let tenths = (size * 10.0 + 0.5).to_u32()

@@ -99,13 +99,35 @@ priv fn width_of(n: SceneNode, base: f64) -> f64 {
 }
 priv fn height_of(n: SceneNode, base: f64) -> f64 { resolve(n, n.height, base, edges_y(n)) }
 
+// Images, videos and drawings.
+
+/// Natural width over height, or unset when it is unknown.
+priv fn aspect_of(n: SceneNode) -> f64 {
+    if n.col_gap > 0.0 && n.row_gap > 0.0 { n.col_gap.to_f64() / n.row_gap.to_f64() } else { UNSET }
+}
+
+/// Auto width of a replaced node: from its height `h` (border box, may be unset), else its natural width.
+priv fn replaced_width(n: SceneNode, h: f64) -> f64 {
+    let natural = std.f64.max(n.col_gap.to_f64(), 0.0)
+    let from_height = if unset(h) { UNSET } else { std.f64.max(h - edges_y(n), 0.0) * aspect_of(n) }
+    clamp_width(n, or_else(from_height, natural) + edges_x(n))
+}
+
+/// Content height of a replaced node that is `inner_w` wide.
+priv fn replaced_height(n: SceneNode, inner_w: f64) -> f64 {
+    or_else(inner_w / aspect_of(n), std.f64.max(n.row_gap.to_f64(), 0.0))
+}
+
 // Intrinsic widths.
 
 priv fn content_widths(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64) -> Intrinsic {
     if st.intrinsic[n] is .Some(known) { return known }
     let node = s.node(n)
     let out = Intrinsic { min: 0.0, max: 0.0 }
-    if node.kind == NodeKind.Text {
+    if is_replaced(node) {
+        let w = std.f64.max(replaced_width(node, height_of(node, UNSET)) - edges_x(node), 0.0)
+        out = Intrinsic { min: w, max: w }
+    } else if node.kind == NodeKind.Text {
         out = inline_widths(mut st, s, fonts, [n])
     } else if node.display == Display.Flex {
         let sum = node.flex_direction == FlexDirection.Row
@@ -165,8 +187,8 @@ priv fn inline_widths(mut st: LayoutState, s: Scene, fonts: FontSet, items: [u64
     for c in items {
         let child = s.node(c)
         if child.kind == NodeKind.Text {
-            narrow.push_text(fonts, c, child.text, child.font_size, child.font_weight)
-            wide.push_text(fonts, c, child.text, child.font_size, child.font_weight)
+            narrow.push_text(fonts, c, child.text, child.font_size, face_of(child))
+            wide.push_text(fonts, c, child.text, child.font_size, face_of(child))
         } else {
             let w = outer_widths(mut st, s, fonts, c)
             narrow.push_atomic(c, w.min)
@@ -176,9 +198,11 @@ priv fn inline_widths(mut st: LayoutState, s: Scene, fonts: FontSet, items: [u64
     Intrinsic { min: narrow.min_content(fonts), max: wide.max_content(fonts) }
 }
 
-/// Shrink-to-fit width in `available` px (margins already taken off).
-priv fn fit_width(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, available: f64) -> f64 {
+/// Shrink-to-fit width in `available` px (margins already taken off). A replaced node takes its
+/// width from its height instead, which may be a percentage of `base_h`.
+priv fn fit_width(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, available: f64, base_h: f64) -> f64 {
     let node = s.node(n)
+    if is_replaced(node) { return replaced_width(node, height_of(node, base_h)) }
     let w = content_widths(mut st, s, fonts, n)
     let edges = edges_x(node)
     clamp_width(node, std.f64.min(w.max + edges, std.f64.max(w.min + edges, available)))
@@ -237,7 +261,9 @@ priv fn layout_node(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, w: f6
     let node = s.node(n)
     let inner_w = std.f64.max(w - edges_x(node), 0.0)
     let inner_h = if unset(h) { UNSET } else { std.f64.max(h - edges_y(node), 0.0) }
-    let content = if node.kind == NodeKind.Text {
+    let content = if is_replaced(node) {
+        replaced_height(node, inner_w)
+    } else if node.kind == NodeKind.Text {
         layout_inline(mut st, s, fonts, n, [n], inner_w, inner_h, 0.0, place)
     } else if node.display == Display.Flex {
         layout_flex(mut st, s, fonts, n, inner_w, inner_h, place)
@@ -273,14 +299,14 @@ priv fn place_absolute(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, cb
     let w = width_of(node, cb.w)
     if unset(w) {
         let available = cb.w - or_else(left, 0.0) - or_else(right, 0.0) - margins_x(node)
-        w = if unset(left) || unset(right) {
-            fit_width(mut st, s, fonts, n, available)
+        w = if unset(left) || unset(right) || is_replaced(node) {
+            fit_width(mut st, s, fonts, n, available, cb.h)
         } else {
             clamp_width(node, available)
         }
     }
     let h = height_of(node, cb.h)
-    if unset(h) && !unset(top) && !unset(bottom) {
+    if unset(h) && !unset(top) && !unset(bottom) && !is_replaced(node) {
         h = std.f64.max(cb.h - top - bottom - margins_y(node), edges_y(node))
     }
     let height = layout_node(mut st, s, fonts, n, w, h, true)
@@ -338,7 +364,7 @@ priv fn Margin.total(m: Margin) -> f64 { m.pos + m.neg }
 /// Whether the node's margins may collapse with those of its children.
 priv fn collapses(s: Scene, n: u64) -> bool {
     let node = s.node(n)
-    if node.parent < 0 || node.kind == NodeKind.Text { return false }
+    if node.parent < 0 || node.kind != NodeKind.Box { return false }
     node.display == Display.Block && node.position != Position.Absolute
         && s.node(node.parent.to_u64()).display != Display.Flex
 }
@@ -420,7 +446,14 @@ priv fn layout_block(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, inne
         run.clear()
         margin = margin.join(top_margin(s, c))
         let at = if leading { y } else { y + margin.total() }
-        let w = or_else(width_of(child, inner_w), clamp_width(child, inner_w - margins_x(child)))
+        let w = width_of(child, inner_w)
+        if unset(w) {
+            w = if is_replaced(child) {
+                replaced_width(child, height_of(child, inner_h))
+            } else {
+                clamp_width(child, inner_w - margins_x(child))
+            }
+        }
         let h = layout_node(mut st, s, fonts, c, w, height_of(child, inner_h), place)
         if place { put(mut st, s, c, left + child.margin_left.to_f64(), top + at) }
         if is_empty_block(s, c) {
@@ -451,11 +484,11 @@ priv fn layout_inline(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, ite
     for c in items {
         let child = s.node(c)
         if child.kind == NodeKind.Text {
-            run.push_text(fonts, c, child.text, child.font_size, child.font_weight)
+            run.push_text(fonts, c, child.text, child.font_size, face_of(child))
             continue
         }
         let margins = margins_x(child)
-        let w = or_else(width_of(child, inner_w), fit_width(mut st, s, fonts, c, inner_w - margins))
+        let w = or_else(width_of(child, inner_w), fit_width(mut st, s, fonts, c, inner_w - margins, inner_h))
         // Always placed: the line needs the box's baseline.
         layout_node(mut st, s, fonts, c, w, height_of(child, inner_h), true)
         run.push_atomic(c, w + margins)
@@ -500,7 +533,7 @@ priv fn layout_inline(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, ite
 
 priv fn line_extent(fonts: FontSet, n: SceneNode) -> Extent {
     let size = n.font_size.to_f64()
-    let face = fonts.face(n.font_weight)
+    let face = fonts.lookup(face_of(n))
     let height = line_height_px(face, size, n.line_height)
     let above = line_ascent(face, size, height)
     Extent { above, below: height - above }
@@ -587,6 +620,12 @@ priv fn flex_item(mut st: LayoutState, s: Scene, fonts: FontSet, p: SceneNode, c
         item.main_margins = margins_x(node)
         item.cross_margins = margins_y(node)
         item.stretches = stretch && unset(height_of(node, inner_h))
+        if is_replaced(node) {
+            // Stretching to a known height counts as having that height.
+            let h = if item.stretches && !p.flex_wrap { inner_h - margins_y(node) } else { height_of(node, inner_h) }
+            content = replaced_width(node, h)
+            content_min = content
+        }
     } else {
         item.edges = edges_y(node)
         item.main_margins = margins_y(node)
@@ -599,7 +638,7 @@ priv fn flex_item(mut st: LayoutState, s: Scene, fonts: FontSet, p: SceneNode, c
         } else if stretch && !p.flex_wrap {
             clamp_width(node, available)
         } else {
-            fit_width(mut st, s, fonts, c, available)
+            fit_width(mut st, s, fonts, c, available, inner_h)
         }
         item.auto_height = layout_node(mut st, s, fonts, c, item.cross, UNSET, false)
         content = item.auto_height

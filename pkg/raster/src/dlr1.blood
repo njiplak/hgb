@@ -1,6 +1,7 @@
 namespace raster
 
-// `DLR1`, the binary draw list of docs/MOTION_CANVAS_CONTRACT.md section 2. Little-endian.
+// `DLR1`, the binary draw list of docs/MOTION_CANVAS_CONTRACT.md section 2, with the images and videos
+// of docs/V02_CONTRACT.md section 1A. Little-endian.
 
 /// Decodes a whole buffer. Fails on a bad magic or version, an unknown tag, text that isn't UTF-8,
 /// and bytes missing or left over; `at` is the offset of the problem.
@@ -64,6 +65,19 @@ priv fn get_u32(b: [u8], mut at: u64) -> u32 fails { std.Malformed } { std.bytes
 @inline
 priv fn get_f32(b: [u8], mut at: u64) -> f32 fails { std.Malformed } { std.f32.from_bits(get_u32(b, mut at)?) }
 
+@inline
+priv fn get_f64(b: [u8], mut at: u64) -> f64 fails { std.Malformed } { std.f64.from_bits(std.bytes.load_u64_le(b, need(b, mut at, 8u64)?)) }
+
+/// Reads a length and that much UTF-8 into `text`, which is left alone when it already says the same.
+priv fn get_text(b: [u8], mut at: u64, mut text: str) fails { std.Malformed } {
+    let len = get_u32(b, mut at)?.to_u64()
+    let from = need(b, mut at, len)?
+    let raw: [u8] = b[from..from + len]
+    if !std.bytes.eq(text, raw) {
+        text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { at: bad } => fail std.Malformed { at: from + bad } }
+    }
+}
+
 /// Reads `n` floats, checked for length before anything is allocated.
 priv fn get_floats(b: [u8], mut at: u64, n: u64, mut out: Vec<f32>) fails { std.Malformed } {
     let from = need(b, mut at, n * 4u64)?
@@ -90,6 +104,8 @@ priv fn salvage(move c: DrawCmd) -> Spare {
     match move c {
         .TextRun { text, .. } => { s.text = move text },
         .TextRunEx { text, .. } => { s.text = move text },
+        .DrawImage { path, .. } => { s.text = move path },
+        .DrawVideo { path, .. } => { s.text = move path },
         .FillLinearGradient { stops, .. } => { s.stops = move stops },
         .FillRadialGradient { stops, .. } => { s.stops = move stops },
         .StrokeCircle { dashes, .. } => { s.dashes = move dashes },
@@ -195,12 +211,7 @@ priv fn decode_cmd(b: [u8], mut at: u64, move spare: Spare) -> DrawCmd fails { s
             let shadow_dx = get_f32(b, mut at)?
             let shadow_dy = get_f32(b, mut at)?
             let shadow_color = get_u32(b, mut at)?
-            let len = get_u32(b, mut at)?.to_u64()
-            let from = need(b, mut at, len)?
-            let raw: [u8] = b[from..from + len]
-            if !std.bytes.eq(text, raw) {
-                text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { at: bad } => fail std.Malformed { at: from + bad } }
-            }
+            get_text(b, mut at, mut text)?
             DrawCmd.TextRunEx {
                 x, y_baseline, font_size, letter_spacing, font_family, font_style, font_weight, color, stroke_color, stroke_width,
                 stroke_first, shadow_blur, shadow_dx, shadow_dy, shadow_color, text: move text,
@@ -294,6 +305,31 @@ priv fn decode_cmd(b: [u8], mut at: u64, move spare: Spare) -> DrawCmd fails { s
             DrawCmd.PushBlur { radius }
         },
         15u8 => DrawCmd.PopBlur,
+        16u8 => {
+            let x = get_f32(b, mut at)?
+            let y = get_f32(b, mut at)?
+            let w = get_f32(b, mut at)?
+            let h = get_f32(b, mut at)?
+            let radius = get_f32(b, mut at)?
+            let object_fit = get_u8(b, mut at)?
+            let _ = get_u8(b, mut at)?
+            let opacity = get_f32(b, mut at)?
+            get_text(b, mut at, mut text)?
+            DrawCmd.DrawImage { x, y, w, h, radius, object_fit, opacity, path: move text }
+        },
+        17u8 => {
+            let x = get_f32(b, mut at)?
+            let y = get_f32(b, mut at)?
+            let w = get_f32(b, mut at)?
+            let h = get_f32(b, mut at)?
+            let radius = get_f32(b, mut at)?
+            let object_fit = get_u8(b, mut at)?
+            let _ = get_u8(b, mut at)?
+            let opacity = get_f32(b, mut at)?
+            let time_sec = get_f64(b, mut at)?
+            get_text(b, mut at, mut text)?
+            DrawCmd.DrawVideo { x, y, w, h, radius, object_fit, opacity, time_sec, path: move text }
+        },
         _ => fail std.Malformed { at: start },
     }
 }

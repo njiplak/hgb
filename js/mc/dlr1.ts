@@ -38,6 +38,10 @@ export interface Native {
   popClip(): void;
   pushBlur(radius: number): void;
   popBlur(): void;
+  /** `fit`: 0 = fill, 1 = contain, 2 = cover, 3 = none. */
+  drawImage(x: number, y: number, w: number, h: number, radius: number, fit: number, opacity: number, path: string): void;
+  /** `time` is the position in the source file, in seconds. */
+  drawVideo(x: number, y: number, w: number, h: number, radius: number, fit: number, opacity: number, time: number, path: string): void;
 }
 
 declare const __mcNative: Native;
@@ -45,10 +49,21 @@ declare const __mcNative: Native;
 declare const __mc_measure_text: (text: string, family: number, italic: number, weight: number, size: number) => number;
 /** `[ascent, descent]` of the matching face, per unit of font size. */
 declare const __mc_font_metrics: (family: number, italic: number, weight: number) => number[];
+/** Id of the registered custom font (3 and up) with this name, or -1. */
+declare const __mc_find_family: (name: string) => number;
+/** `[width, height]` of an image file; throws when it cannot be read. */
+declare const __mc_probe_image: (path: string) => number[];
+/** `[width, height, seconds, has sound]` of an MP4 or QuickTime file, 0 where unknown; undefined when it cannot be read. */
+declare const __mc_probe_video: (path: string) => number[] | undefined;
 
 export const native: Native = __mcNative;
 export const measureText = __mc_measure_text;
 export const fontMetrics = __mc_font_metrics;
+export const findFamily = __mc_find_family;
+export const probeImage = __mc_probe_image;
+export const probeVideo = __mc_probe_video;
+
+export const FIT_FILL = 0;
 
 export const PATH_CLOSED = 1;
 export const PATH_STROKE_FIRST = 2;

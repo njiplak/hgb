@@ -9,14 +9,14 @@ priv fn repo() -> AssetRoots needs { std.sys.Fs } fails { std.sys.IoError } { As
 test "arguments" {
     let a = parse_args(["render", "a.js", "Id", "-o", "x.mp4", "--threads", "6", "--bitrate", "5000000"])?
     assert a.words.len() == 3 && a.words[2] == "Id" && a.out == "x.mp4"
-    assert a.workers == 6 && a.bitrate_bps == 5000000
+    assert a.workers == 6 && a.format.bitrate_bps == 5000000
     for bad in [["--bitrate", "100000001"], ["--threads", "0"], ["--nope", "1"]] {
         assert (try parse_args(bad)).is_err()
     }
     assert (try parse_args(["-o"])).is_err()
 
     let d = parse_args(["list", "a.ts"])?
-    assert d.engine is .None && !d.vfr_holds && !d.no_audio && d.bitrate_bps == 0
+    assert d.engine is .None && !d.vfr_holds && !d.no_audio && d.format.bitrate_bps == 0
     let m = parse_args(["--engine", "motion-canvas", "--vfr-holds", "--no-audio", "--audio", "t.mp3", "--sans-font", "s.ttf"])?
     assert m.engine is .Some(.MotionCanvas) && m.vfr_holds && m.no_audio && m.audio == "t.mp3" && m.sans_font == "s.ttf"
     assert parse_args(["--engine", "remotion"])?.engine is .Some(.Remotion) && parse_args(["--engine", "auto"])?.engine is .None
@@ -38,9 +38,14 @@ test "draw commands keep every field" {
         .FillLinearGradient { x: 1.0, y: 2.0, w: 3.0, h: 4.0, radius: 5.0, angle_deg: 6.0, stops: [scene_layout.GradStop { pos: 0.25, color: 7 }] },
         .StrokeRect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, radius: 5.0, border_width: 6.0, color: 7 },
         .TextRun { x: 1.0, y_baseline: 2.0, font_size: 3.0, font_weight: 600, color: 5, text: "six" },
+        .TextRunStyled { x: 1.0, y_baseline: 2.0, font_size: 3.0, font_family: 4, font_style: 1, font_weight: 600, color: 5, text: "six" },
+        .DrawImage { x: 1.0, y: 2.0, w: 3.0, h: 4.0, radius: 5.0, object_fit: 2, opacity: 0.5, path: "p" },
+        .DrawVideo { x: 1.0, y: 2.0, w: 3.0, h: 4.0, radius: 5.0, object_fit: 1, opacity: 0.5, time_sec: 6.5, path: "v" },
+        // Version 1, 9 x 9 pixels, one command: PopLayer.
+        .SvgEmbed { x: 1.0, y: 2.0, w: 3.0, h: 4.0, view_x: 1.0, view_y: 2.0, view_w: 3.0, view_h: 4.0, dlr_bytes: b"DLR1\x01\0\0\0\x09\0\0\0\x09\0\0\0\x01\0\0\0\x02".to_vec() },
     ]
-    let c = to_raster(scene_layout.DrawList { cmds: move cmds }).cmds
-    assert c.len() == 7
+    let c = to_raster(scene_layout.DrawList { cmds: move cmds })?.cmds
+    assert c.len() == 11
     assert c[0] is .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty }
         && opacity == 0.5 && has_transform && cx == 1.0 && cy == 2.0 && m00 == 3.0 && m01 == 4.0 && m10 == 5.0 && m11 == 6.0 && tx == 7.0 && ty == 8.0
     assert c[1] is .PopLayer
@@ -53,14 +58,27 @@ test "draw commands keep every field" {
         && x == 1.0 && y == 2.0 && w == 3.0 && h == 4.0 && radius == 5.0 && border_width == 6.0 && color == 7
     assert c[6] is .TextRun { x, y_baseline, font_size, font_weight, color, text }
         && x == 1.0 && y_baseline == 2.0 && font_size == 3.0 && font_weight == 600 && color == 5 && text == "six"
+    assert c[7] is .TextRunEx { x, y_baseline, font_size, letter_spacing, font_family, font_style, font_weight, color, stroke_width, shadow_color, text, .. }
+        && x == 1.0 && y_baseline == 2.0 && font_size == 3.0 && letter_spacing == 0.0 && font_family == 4 && font_style == 1 && font_weight == 600 && color == 5 && stroke_width == 0.0 && shadow_color == 0 && text == "six"
+    assert c[8] is .DrawImage { x, y, w, h, radius, object_fit, opacity, path }
+        && x == 1.0 && y == 2.0 && w == 3.0 && h == 4.0 && radius == 5.0 && object_fit == 2 && opacity == 0.5 && path == "p"
+    assert c[9] is .DrawVideo { x, y, w, h, radius, object_fit, opacity, time_sec, path }
+        && x == 1.0 && y == 2.0 && w == 3.0 && h == 4.0 && radius == 5.0 && object_fit == 1 && opacity == 0.5 && time_sec == 6.5 && path == "v"
+    assert c[10] is .PopLayer
+
+    for (view_x, bytes, words) in [(0.0f32, b"DLR1", "can't be placed"), (1.0f32, b"DLR1", "damaged <svg>")] {
+        let list = scene_layout.DrawList { cmds: [.SvgEmbed { x: 1.0, y: 2.0, w: 3.0, h: 4.0, view_x, view_y: 2.0, view_w: 3.0, view_h: 4.0, dlr_bytes: bytes.to_vec() }] }
+        assert (try { let _ = to_raster(move list)?; "" } catch { AppError { text } => text }).contains(words)
+    }
 }
 
 test "every reference frame of the examples looks like Chrome's" {
-    provide { std.sys.Host, Qjs, Mc } {
+    provide { std.sys.Host, Qjs, Mc, VideoDec } {
         let (code, engine) = load_code("examples/src/index.ts", .None, repo()?)?
         let js = JsEngine.open(code, engine, [])?
         defer JsEngine.close(move js)
         let p = StillPainter.new(engine, Fonts.load(FONTS, engine, "")?)?
+        defer StillPainter.close(move p)
         let comps = js.compositions("", true)?
         let keys = composition_keyframes(Args {}, comps)?
         for (id, count) in [("HelloMotion", 4u64), ("SlidesCaptions", 5u64), ("HgbLaunch", 8u64)] {
@@ -94,7 +112,7 @@ test "verify finds the reference frames by itself" {
 }
 
 test "video: held frames are painted once, and errors stop every thread" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc, VideoDec } {
         let (code, engine) = load_code(FIXTURES, .None, repo()?)?
         let js = JsEngine.open(code, engine, [])?
         defer JsEngine.close(move js)
@@ -122,7 +140,7 @@ priv const PROJECT: str = "js/fixtures/mc/project.ts"
 priv fn red_at(c: raster.Canvas, x: u32, y: u32) -> u32 { c.pixel(x, y) >> 24 }
 
 test "Motion Canvas: list, stills and mirrored dashes" {
-    provide { std.sys.Host, Qjs, Mc } {
+    provide { std.sys.Host, Qjs, Mc, VideoDec } {
         let (code, engine) = load_code(PROJECT, .None, repo()?)?
         assert engine == .MotionCanvas
         let fonts = Fonts.load(FONTS, engine, "")?
@@ -131,6 +149,7 @@ test "Motion Canvas: list, stills and mirrored dashes" {
         let all = js.compositions("", true)?
         assert all.len() == 3 && all[0].id == "mc-fixture" && all[1].id == "first" && all[2].id == "second"
         let p = StillPainter.new(engine, fonts)?
+        defer StillPainter.close(move p)
         let c = StillPainter.paint(mut p, js, js.composition("second", "", true)?, "", 5)?
         // Dashes start at 3 o'clock: one runs down on the left, and up when mirrored.
         for (x, y) in [(758u32, 565u32), (757u32, 580u32)] {
@@ -154,12 +173,13 @@ priv fn assert_corners(c: raster.Canvas, rgba: u32) {
 }
 
 test "Motion Canvas: view.fill paints the background" {
-    provide { std.sys.Host, Qjs, Mc } {
+    provide { std.sys.Host, Qjs, Mc, VideoDec } {
         let (code, engine) = load_code(PROJECT, .None, repo()?)?
         let fonts = Fonts.load(FONTS, engine, "")?
         let js = JsEngine.open(code, engine, fonts.faces)?
         defer JsEngine.close(move js)
         let p = StillPainter.new(engine, fonts)?
+        defer StillPainter.close(move p)
         let c = StillPainter.paint(mut p, js, js.composition("first", "", true)?, "", 0)?
         // Below the scene's own box.
         assert_corners(c, 0x101820ff)
@@ -195,7 +215,7 @@ export default makeProject({
 "#
 
 test "Motion Canvas: view.fill covers the project's background" {
-    provide { std.sys.Host, Qjs, Mc } {
+    provide { std.sys.Host, Qjs, Mc, VideoDec } {
         let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         std.sys.Fs.write(tmp.join("fills.tsx")?, std.bytes.of_str(FILLS))?
@@ -206,6 +226,7 @@ test "Motion Canvas: view.fill covers the project's background" {
         let js = JsEngine.open(code, engine, fonts.faces)?
         defer JsEngine.close(move js)
         let p = StillPainter.new(engine, fonts)?
+        defer StillPainter.close(move p)
         for (id, frame, rgba) in [("unset", 5u32, 0x0000ffffu32), ("signal", 5u32, 0xff0000ffu32), ("signal", 20u32, 0x101820ffu32)] {
             assert_corners(StillPainter.paint(mut p, js, js.composition(id, "", true)?, "", frame)?, rgba)
         }
@@ -235,7 +256,7 @@ priv fn tone() -> Vec<u8> {
 }
 
 test "Motion Canvas video: holds, sound, unknown length" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc, VideoDec } {
         let (code, engine) = load_code(PROJECT, .None, repo()?)?
         let fonts = Fonts.load(FONTS, engine, "")?
         let dir = std.r#test.TempDir.with_prefix("hgb-test-")?
@@ -247,7 +268,7 @@ test "Motion Canvas video: holds, sound, unknown length" {
             let js = JsEngine.open(code, engine, fonts.faces)?
             defer JsEngine.close(move js)
             let out = dir.join("v.mp4")?
-            let stats = render_video(js, js.composition("mc-fixture", "", false)?, "", fonts, out, RenderOptions { vfr_holds, audio: if sound { wav.clone() } else { "" } })?
+            let stats = render_video(js, js.composition("mc-fixture", "", false)?, "", fonts, out, RenderOptions { vfr_holds, sound: if sound { .File { path: wav.clone() } } else { .Project } })?
             // 30 + 20 frames and the project's last one.
             assert stats.frames >= 50 && stats.frames <= 51 && stats.unique >= 11 && stats.unique <= 13
             if first is .Some(s) { assert stats == s } else { first = .Some(stats) }
@@ -314,17 +335,18 @@ priv fn install_into(share: str) needs { std.sys.Fs, std.sys.Process } fails { s
 }
 
 /// Bundles, opens and paints a frame of `entry` with nothing but the files under `roots`.
-priv fn paints(entry: str, id: str, roots: AssetRoots) -> bool needs { Qjs, Mc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
+priv fn paints(entry: str, id: str, roots: AssetRoots) -> bool needs { Qjs, Mc, VideoDec, std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
     let (code, engine) = load_code(entry, .None, roots)?
     let fonts = load_fonts(Args {}, engine, roots)?
     let js = JsEngine.open(code, engine, fonts.faces)?
     defer JsEngine.close(move js)
     let p = StillPainter.new(engine, fonts)?
+    defer StillPainter.close(move p)
     StillPainter.paint(mut p, js, js.composition(id, "", true)?, "", 5)?.width > 0
 }
 
 test "an installation works without the repository" {
-    provide { std.sys.Host, Qjs, Mc } {
+    provide { std.sys.Host, Qjs, Mc, VideoDec } {
         let tmp = std.r#test.TempDir.with_prefix("hgb-test-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let share = tmp.join("share/hgb")?

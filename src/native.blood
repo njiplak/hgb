@@ -7,6 +7,8 @@ shareable extern service Qjs {
     fn load_bundle(handle: u64, code: [u8]) -> i32 = "qjs_load_bundle"
     fn list_compositions(handle: u64, props_json: [u8], mut out: [u8]) -> i64 = "qjs_list_compositions"
     fn render_frame(handle: u64, comp_id: [u8], props_json: [u8], frame: i32, mut out: [u8]) -> i64 = "qjs_render_frame"
+    fn list_fonts(handle: u64, mut out: [u8]) -> i64 = "qjs_list_fonts"
+    fn list_audio_clips(handle: u64, comp_id: [u8], props_json: [u8], mut out: [u8]) -> i64 = "qjs_list_audio_clips"
     fn last_error(handle: u64, mut out: [u8]) -> i64 = "qjs_last_error"
 }
 
@@ -19,18 +21,28 @@ shareable extern service Mc {
     fn list_compositions(handle: u64, mut out: [u8]) -> i64 = "mc_list_compositions"
     fn describe(handle: u64, mut out: [u8]) -> i64 = "mc_describe"
     fn render_frame(handle: u64, comp_id: [u8], frame: i32, mut out: [u8]) -> i64 = "mc_render_frame"
+    fn list_audio_clips(handle: u64, comp_id: [u8], mut out: [u8]) -> i64 = "mc_list_audio_clips"
     fn last_error(handle: u64, mut out: [u8]) -> i64 = "mc_last_error"
 }
 
-/// VideoToolbox H.264 encoder, AudioToolbox AAC encoder and MP4 muxer (csrc/video_enc.h).
+/// VideoToolbox H.264 and HEVC encoder, AudioToolbox AAC encoder and MP4 muxer (csrc/video_enc.h).
 extern service VideoEnc {
-    fn open(path: [u8], width: u32, height: u32, fps: u32, bitrate_bps: u32) -> u64 = "venc_open"
+    fn open(path: [u8], width: u32, height: u32, fps: u32, bitrate_bps: u32, codec: u32, quality: f32) -> u64 = "venc_open_ex"
     fn write_rgba(handle: u64, rgba: [u8]) -> i32 = "venc_write_rgba"
     fn repeat_last(handle: u64, count: u32) -> i32 = "venc_repeat_last"
-    fn attach_audio(handle: u64, path: [u8], offset_sec: f64) -> i32 = "venc_attach_audio"
+    fn add_audio_clip(handle: u64, path: [u8], timeline_start_sec: f64, source_trim_start_sec: f64, duration_sec: f64, volume: f32) -> i32 = "venc_add_audio_clip"
     fn set_vfr_holds(handle: u64, enable: i32) -> i32 = "venc_set_vfr_holds"
     fn close(handle: u64) -> i32 = "venc_close"
     fn last_error(handle: u64, mut out: [u8]) -> i64 = "venc_last_error"
+}
+
+/// VideoToolbox decoder for the video tracks of MP4 files (csrc/video_dec.h). Distinct handles are thread-safe.
+shareable extern service VideoDec {
+    fn open(path: [u8]) -> u64 = "vdec_open"
+    fn close(handle: u64) -> () = "vdec_close"
+    fn info(handle: u64, mut width: u32, mut height: u32, mut duration_us: u64, mut fps_num: u32, mut fps_den: u32) -> i32 = "vdec_info"
+    fn frame_at(handle: u64, time_sec: f64, mut rgba: [u8]) -> i32 = "vdec_frame_at"
+    fn last_error(handle: u64, mut out: [u8]) -> i64 = "vdec_last_error"
 }
 
 /// The running program (csrc/platform.h).
@@ -47,12 +59,19 @@ pub enum Engine { Remotion, MotionCanvas }
 
 /// One composition as the bundle describes it. A duration of 0 is one not known yet.
 @derive(std.Json, Eq, Show)
-pub struct Composition {
-    id: str, width: u32, height: u32, fps: u32, durationInFrames: u32,
-    /// Path of the sound track; empty without one.
-    audio: str = "",
-    /// Seconds by which the sound starts after the first frame.
-    audioOffset: f64 = 0.0,
+pub struct Composition { id: str, width: u32, height: u32, fps: u32, durationInFrames: u32 }
+
+/// A face that a Remotion project registered with `loadFont`.
+@derive(std.Json, Eq, Show)
+pub struct CustomFace { familyId: u8, family: str, weight: u16, italic: bool, path: str }
+
+/// A stretch of a sound file in the video. Times are in seconds, `durationSec` in those of the video.
+@derive(std.Json, Eq, Show)
+pub struct AudioClip {
+    path: str, timelineStartSec: f64 = 0.0, sourceTrimStartSec: f64 = 0.0,
+    /// 0 plays to the end of the file or the video.
+    durationSec: f64 = 0.0,
+    volume: f64 = 1.0, playbackRate: f64 = 1.0,
 }
 
 /// One QuickJS runtime with a bundle loaded; `close` frees it. Not `linear`, so that it can be lent
@@ -105,27 +124,56 @@ priv fn JsEngine.error(js: JsEngine, what: str) -> str needs { Qjs, Mc } {
     message(buf, n, what)
 }
 
-priv fn JsEngine.list_into(js: JsEngine, props: str, play: bool, mut buf: Vec<u8>) -> i64 needs { Qjs, Mc } {
-    match js.engine {
-        .Remotion => Qjs.list_compositions(js.handle, props, mut buf),
-        .MotionCanvas => if play { Mc.list_compositions(js.handle, mut buf) } else { Mc.describe(js.handle, mut buf) },
+/// What a bundle can be asked for as JSON.
+priv enum Listing { Compositions { props: str, play: bool }, Fonts, Audio { id: str, props: str } }
+
+priv fn JsEngine.list_into(js: JsEngine, what: Listing, mut buf: Vec<u8>) -> i64 needs { Qjs, Mc } {
+    let h = js.handle
+    match (js.engine, what) {
+        (.Remotion, .Compositions { props, .. }) => Qjs.list_compositions(h, props, mut buf),
+        (.Remotion, .Fonts) => Qjs.list_fonts(h, mut buf),
+        (.Remotion, .Audio { id, props }) => Qjs.list_audio_clips(h, id, props, mut buf),
+        (.MotionCanvas, .Compositions { play, .. }) => if play { Mc.list_compositions(h, mut buf) } else { Mc.describe(h, mut buf) },
+        // Its fonts are registered by `JsEngine.open`.
+        (.MotionCanvas, .Fonts) => 0,
+        (.MotionCanvas, .Audio { id, .. }) => Mc.list_audio_clips(h, id, mut buf),
     }
+}
+
+/// The JSON of a listing, in a buffer that gets as large as it asks for.
+priv fn JsEngine.json(js: JsEngine, what: Listing, doing: str) -> str needs { Qjs, Mc } fails { AppError } {
+    let buf = Vec.filled<u8>(16384, 0)
+    let n = js.list_into(what, mut buf)
+    if n < -1 {
+        buf = Vec.filled<u8>((-n).to_u64(), 0)
+        n = js.list_into(what, mut buf)
+    }
+    if n < 0 { fail AppError { text: js.error("$doing failed") } }
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
 }
 
 /// Metadata of every composition, after `calculateMetadata`. Empty `props` means `defaultProps`.
 /// Motion Canvas has to play every scene to know their lengths; without `play`, they may be 0.
 pub fn JsEngine.compositions(js: JsEngine, props: str, play: bool) -> Vec<Composition> needs { Qjs, Mc } fails { AppError } {
-    let buf = Vec.filled<u8>(16384, 0)
-    let n = js.list_into(props, play, mut buf)
-    if n < -1 {
-        buf = Vec.filled<u8>((-n).to_u64(), 0)
-        n = js.list_into(props, play, mut buf)
-    }
-    if n < 0 { fail AppError { text: js.error("listing compositions failed") } }
-    let text = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    let text = js.json(.Compositions { props: props.clone(), play }, "listing compositions")?
     try { std.json.decode<Vec<Composition>>(text)? } catch {
         _ => fail AppError { text: "unsupported composition metadata (sizes, fps and durations must be whole numbers): $text" }
     }
+}
+
+/// The faces that a Remotion project uses besides the built-in Inter. Motion Canvas has none: its
+/// fonts are registered by `JsEngine.open`.
+pub fn JsEngine.custom_faces(js: JsEngine) -> Vec<CustomFace> needs { Qjs, Mc } fails { AppError } {
+    if js.engine == .MotionCanvas { return [] }
+    let text = js.json(.Fonts, "listing fonts")?
+    try { std.json.decode<Vec<CustomFace>>(text)? } catch { _ => fail AppError { text: "unsupported font list: $text" } }
+}
+
+/// Everything that sounds in a composition: `<Audio>`, unmuted videos, and the track of a Motion Canvas
+/// project. It plays the frames that the engine has not seen the end of yet.
+pub fn JsEngine.audio_clips(js: JsEngine, id: str, props: str) -> Vec<AudioClip> needs { Qjs, Mc } fails { AppError } {
+    let text = js.json(.Audio { id: id.clone(), props: props.clone() }, "listing the sound of $id")?
+    try { std.json.decode<Vec<AudioClip>>(text)? } catch { _ => fail AppError { text: "unsupported sound list: $text" } }
 }
 
 pub fn JsEngine.composition(js: JsEngine, id: str, props: str, play: bool) -> Composition needs { Qjs, Mc } fails { AppError } {
@@ -158,13 +206,33 @@ pub fn JsEngine.render_frame(js: JsEngine, id: str, props: str, frame: u32, mut 
 /// Highest accepted bitrate: extreme values can panic macOS inside the hardware encoder.
 pub const MAX_BITRATE_BPS: u32 = 100000000
 
+/// Range of the constant quality mode. It knows no bitrate limit, and qualities close to 1 can exceed
+/// what `MAX_BITRATE_BPS` protects the encoder from.
+pub const MIN_QUALITY: f32 = 0.01
+pub const MAX_QUALITY: f32 = 0.90
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264, Hevc }
+
+/// How the pictures are compressed.
+@derive(Copy, Show)
+pub struct VideoFormat {
+    codec: Codec = .H264,
+    /// 0 picks the encoder's default.
+    bitrate_bps: u32 = 0,
+    /// 0 aims for the bitrate; `MIN_QUALITY..=MAX_QUALITY` keeps the quality and lets the size vary.
+    quality: f32 = 0.0,
+}
+
 /// An MP4 being written. `finish` must run for the file to be playable.
 pub linear struct Mp4Writer { priv handle: u64 }
 
-/// `bitrate_bps == 0` picks the encoder's default.
-pub fn Mp4Writer.open(path: str, comp: Composition, bitrate_bps: u32) -> Mp4Writer needs { VideoEnc } fails { AppError } {
+pub fn Mp4Writer.open(path: str, comp: Composition, format: VideoFormat) -> Mp4Writer needs { VideoEnc } fails { AppError } {
+    let VideoFormat { codec, bitrate_bps, quality } = format
     if bitrate_bps > MAX_BITRATE_BPS { fail AppError { text: "bitrate must be at most $MAX_BITRATE_BPS bps" } }
-    let handle = VideoEnc.open(path, comp.width, comp.height, comp.fps, bitrate_bps)
+    // Also refuses NaN.
+    if quality != 0.0 && !(quality >= MIN_QUALITY && quality <= MAX_QUALITY) { fail AppError { text: "quality must be in 0.01..=0.90, got $quality" } }
+    let handle = VideoEnc.open(path, comp.width, comp.height, comp.fps, bitrate_bps, match codec { .H264 => 0, .Hevc => 1 }, quality)
     if handle == 0 { fail AppError { text: enc_error(0, "cannot encode to $path") } }
     Mp4Writer { handle }
 }
@@ -175,9 +243,15 @@ priv fn enc_error(handle: u64, what: str) -> str needs { VideoEnc } {
     message(buf, n, what)
 }
 
-/// Adds a sound track, cut or padded to the length of the video. It starts `delay_sec` after it.
-pub fn Mp4Writer.attach_audio(w: Mp4Writer, path: str, delay_sec: f64) needs { VideoEnc } fails { AppError } {
-    if VideoEnc.attach_audio(w.handle, path, 0.0 - delay_sec) != 0 { fail AppError { text: enc_error(w.handle, "cannot use the audio $path") } }
+/// `VENC_NO_AUDIO_TRACK` of csrc/video_enc.h.
+priv const NO_AUDIO_TRACK: i32 = 1
+
+/// Mixes a clip into the sound track, which is as long as the video. False when the file has no sound
+/// to add. The speed can't be changed: `playbackRate` is up to the caller.
+pub fn Mp4Writer.add_audio_clip(w: Mp4Writer, clip: AudioClip) -> bool needs { VideoEnc } fails { AppError } {
+    let status = VideoEnc.add_audio_clip(w.handle, clip.path, clip.timelineStartSec, clip.sourceTrimStartSec, clip.durationSec, clip.volume.to_f32())
+    if status != 0 && status != NO_AUDIO_TRACK { fail AppError { text: enc_error(w.handle, "cannot use the audio ${clip.path}") } }
+    status == 0
 }
 
 /// Makes held frames longer samples instead of encoding them again.
@@ -201,6 +275,39 @@ pub fn Mp4Writer.finish(move w: Mp4Writer) needs { VideoEnc } fails { AppError }
 pub fn Mp4Writer.abandon(move w: Mp4Writer) needs { VideoEnc } {
     let Mp4Writer { handle } = move w
     let _ = VideoEnc.close(handle)
+}
+
+/// A video file being read; `close` must run. One thread may use it at a time.
+pub linear struct VideoDecoder { priv handle: u64, width: u32, height: u32 }
+
+pub fn VideoDecoder.open(path: str) -> VideoDecoder needs { VideoDec } fails { AppError } {
+    let handle = VideoDec.open(path)
+    if handle == 0 { fail AppError { text: dec_error(0, "cannot read the video $path") } }
+    let (width, height, duration_us, fps_num, fps_den) = (0u32, 0u32, 0u64, 0u32, 0u32)
+    if VideoDec.info(handle, mut width, mut height, mut duration_us, mut fps_num, mut fps_den) != 0 {
+        let text = dec_error(handle, "cannot read the video $path")
+        VideoDec.close(handle)
+        fail AppError { text }
+    }
+    VideoDecoder { handle, width, height }
+}
+
+/// Writes the frame that shows at `time_sec` as RGBA into `rgba`, resized to fit.
+pub fn VideoDecoder.frame_at(d: VideoDecoder, time_sec: f64, mut rgba: Vec<u8>) needs { VideoDec } fails { AppError } {
+    let n = d.width.to_u64() * d.height.to_u64() * 4
+    if rgba.len() != n { rgba = Vec.filled<u8>(n, 0) }
+    if VideoDec.frame_at(d.handle, time_sec, mut rgba) != 0 { fail AppError { text: dec_error(d.handle, "decoding a video at $time_sec s failed") } }
+}
+
+pub fn VideoDecoder.close(move d: VideoDecoder) needs { VideoDec } {
+    let VideoDecoder { handle, .. } = move d
+    VideoDec.close(handle)
+}
+
+priv fn dec_error(handle: u64, what: str) -> str needs { VideoDec } {
+    let buf = Vec.filled<u8>(ERROR_BYTES, 0)
+    let n = VideoDec.last_error(handle, mut buf)
+    message(buf, n, what)
 }
 
 /// A file or folder that hgb needs at run time and that is not part of the binary.

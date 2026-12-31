@@ -5,7 +5,7 @@ namespace raster
 pub struct GradStop { pub pos: f32, pub color: u32 }
 
 /// Draw commands in painter's order: the first seven are docs/CONTRACT.md section 3, the rest
-/// docs/MOTION_CANVAS_CONTRACT.md section 2. Colours are packed RGBA; alpha 0 means none.
+/// docs/MOTION_CANVAS_CONTRACT.md section 2 and docs/V02_CONTRACT.md section 1A. Colours are packed RGBA; alpha 0 means none.
 pub enum DrawCmd {
     PushLayer { opacity: f32, has_transform: bool, cx: f32, cy: f32, m00: f32, m01: f32, m10: f32, m11: f32, tx: f32, ty: f32 },
     PopLayer,
@@ -55,6 +55,12 @@ pub enum DrawCmd {
     /// Blurs everything up to `PopBlur` by a Gaussian of standard deviation `radius`, as CSS does.
     PushBlur { radius: f32 },
     PopBlur,
+    /// An image from `Rasterizer.register_image` and its siblings, in a box with rounded corners.
+    /// `object_fit` 0 = fill, 1 = contain, 2 = cover, 3 = none. Draws nothing until `path` is registered.
+    DrawImage { x: f32, y: f32, w: f32, h: f32, radius: f32, object_fit: u8, opacity: f32, path: str },
+    /// The same for the frame last given to `Rasterizer.set_video_frame`. `time_sec` tells the caller
+    /// which frame that should be; painting doesn't look at it.
+    DrawVideo { x: f32, y: f32, w: f32, h: f32, radius: f32, object_fit: u8, opacity: f32, time_sec: f64, path: str },
 }
 
 pub const PATH_CLOSED: u8 = 1u8
@@ -96,7 +102,9 @@ priv fn canvas_reset(mut c: Canvas, width: u32, height: u32) {
     c.width = width
     c.height = height
     if c.pixels.len() < n * 4u64 {
-        c.pixels = Vec.filled<u8>(n * 4u64, 0u8)
+        // The old storage goes first. Steps of 64 KB keep a layer that grows from allocating every frame.
+        c.pixels = Vec.new<u8>()
+        c.pixels = Vec.filled<u8>((n * 4u64 + 65535u64) / 65536u64 * 65536u64, 0u8)
     } else {
         fill_span(mut c.pixels, 0u64, n, 0u32)
     }

@@ -18,13 +18,16 @@ priv enum Painted {
 @derive(Copy, Eq, Show)
 pub struct RenderStats { pub frames: u64, pub unique: u64 }
 
+/// The sound of a video: what the project plays, nothing, or one file instead.
+@derive(Eq, Show)
+pub enum Sound { Project, Silent, File { path: str } }
+
 pub struct RenderOptions {
-    bitrate_bps: u32 = 0,
+    format: VideoFormat = VideoFormat {},
     workers: u64 = DEFAULT_WORKERS,
     /// Held frames become longer samples instead of being encoded again.
     vfr_holds: bool = false,
-    /// Path of the sound track; empty for none.
-    audio: str = "",
+    sound: Sound = .Project,
 }
 
 /// The hardware encoder is the bottleneck, so two painters keep it fed; more only cost memory.
@@ -36,12 +39,16 @@ priv const SPARE_CANVASES: u64 = 3
 /// Renders a whole composition to an MP4. The length of a Motion Canvas one may still be unknown.
 pub fn render_video(
     js: JsEngine, comp: Composition, props: str, fonts: Fonts, path: str, opts: RenderOptions,
-) -> RenderStats needs { Qjs, Mc, VideoEnc, std.tasks.Tasks } fails { AppError } {
+) -> RenderStats needs { Qjs, Mc, VideoEnc, VideoDec, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     if comp.durationInFrames == 0 && js.engine == .Remotion { fail AppError { text: "${comp.id} has no frames" } }
-    let writer = Mp4Writer.open(path, comp, opts.bitrate_bps)?
+    let writer = Mp4Writer.open(path, comp, opts.format)?
     try {
         writer.set_vfr_holds(opts.vfr_holds)?
-        if !opts.audio.is_empty() { writer.attach_audio(opts.audio, comp.audioOffset)? }
+        if opts.sound is .File { path: track } {
+            if !writer.add_audio_clip(AudioClip { path: track.clone() })? { fail AppError { text: "$track has no sound that can be read" } }
+        }
+        // Before the work of painting, in case something is wrong with it.
+        if opts.sound == .Project && js.engine == .Remotion { add_project_sound(writer, js, comp, props)? }
     } catch { e => { writer.abandon(); fail e } }
     let canvases = opts.workers + SPARE_CANVASES
     let free = std.sync.Channel.new<raster.Canvas>(canvases)
@@ -66,6 +73,10 @@ pub fn render_video(
     std.sync.Channel.release(move painted)
     match move result {
         .Ok(stats) => {
+            // Now that every scene was played, Motion Canvas knows its clips without playing them again.
+            if opts.sound == .Project && js.engine == .MotionCanvas {
+                try { add_project_sound(writer, js, comp, props)? } catch { e => { writer.abandon(); fail e } }
+            }
             writer.finish()?
             stats
         },
@@ -73,6 +84,16 @@ pub fn render_video(
             writer.abandon()
             fail e
         },
+    }
+}
+
+/// Mixes in what the project plays. Files without sound add nothing, and neither do clips at another
+/// speed, which can't be stretched; a note says so once per file.
+priv fn add_project_sound(writer: Mp4Writer, js: JsEngine, comp: Composition, props: str) needs { Qjs, Mc, VideoEnc, std.sys.Stdio } fails { AppError } {
+    let noted: Set<str> = Set.new<str>()
+    for clip in js.audio_clips(comp.id, props)? {
+        let problem = if clip.playbackRate != 1.0 { "is silent where its playbackRate is not 1" } else if !writer.add_audio_clip(clip)? { "has no sound that can be read" } else { continue }
+        if noted.insert(clip.path.clone()) { std.sys.Stdio.eprintln("hgb: note: ${clip.path} $problem") }
     }
 }
 
@@ -135,9 +156,10 @@ priv fn queue(
 /// Paints jobs until there are none left.
 priv fn paint_jobs(
     engine: Engine, fonts: Fonts, jobs: std.sync.Channel<Job>, painted: std.sync.Channel<Painted>,
-) {
+) needs { VideoDec, std.sys.Fs } {
     try {
         let p = Painter.new(engine, fonts)?
+        defer Painter.close(move p)
         while true {
             // A closed queue means that there is nothing left to paint.
             let Job { seq, held, scene, canvas } = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }

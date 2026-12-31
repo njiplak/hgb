@@ -23,7 +23,7 @@ import {
   vectorSignal,
   writeVector,
 } from './core';
-import { PATH_CLOSED, PATH_END_ARROW, PATH_START_ARROW, PATH_STROKE_FIRST, native } from './dlr1';
+import { FIT_FILL, PATH_CLOSED, PATH_END_ARROW, PATH_START_ARROW, PATH_STROKE_FIRST, native, probeImage, probeVideo } from './dlr1';
 import { type LayoutBox, type TextSegment, ensureLayout, familyId, isItalic, layoutEnabled, solveRoot } from './layout';
 import { type Polyline, flattenPath, polylineLength, roundedRect, trimPolyline } from './svg-path';
 
@@ -124,7 +124,11 @@ const DEFAULTS: Record<string, any> = {
   fill: null, stroke: null, strokeFirst: false, lineWidth: 0, lineJoin: 'miter', lineCap: 'butt', lineDash: null, lineDashOffset: 0,
   closed: false, start: 0, end: 1, startOffset: 0, endOffset: 0, startArrow: false, endArrow: false, arrowSize: 24,
   startAngle: 0, endAngle: 360, counterclockwise: false, points: null, data: '', text: '',
+  src: null, alpha: 1, smoothing: true, time: 0, loop: false, playbackRate: 1, volume: 1,
 };
+/** Only images and videos have signals for these: components may use the names for themselves. */
+const MEDIA_PROPS = ['src', 'alpha', 'smoothing'];
+const VIDEO_PROPS = ['loop', 'playbackRate', 'volume'];
 for (const side of SIDES) DEFAULTS[`padding${side}`] = DEFAULTS[`margin${side}`] = 0;
 for (const corner of CORNERS) DEFAULTS[`radius${corner}`] = 0;
 
@@ -179,9 +183,14 @@ interface Shadow {
 /** Number of containers that set fonts for the text inside them. */
 let fontContainers = 0;
 let zIndexUsed = false;
+/** Set while children given as a function are being made. */
+let spawning = false;
+/** Videos that are playing, in the order they were started. */
+export const playingVideos = new Set<Video>();
 export function resetNodes(): void {
   fontContainers = 0;
   zIndexUsed = false;
+  playingVideos.clear();
 }
 
 export type NodeProps = any;
@@ -192,6 +201,8 @@ export type CircleProps = any;
 export type LineProps = any;
 export type PathProps = any;
 export type TxtProps = any;
+export type ImgProps = any;
+export type VideoProps = any;
 
 export class Node implements LayoutBox {
   static readonly isNodeClass = true;
@@ -325,7 +336,16 @@ export class Node implements LayoutBox {
   }
   protected setChildren(raw: any): void {
     if (isReactive(raw)) {
-      this.spawner = new Cell(raw, value => this.parseChildren(value));
+      const spawn = () => {
+        const outer = spawning;
+        spawning = true;
+        try {
+          return raw();
+        } finally {
+          spawning = outer;
+        }
+      };
+      this.spawner = new Cell(spawn, value => this.parseChildren(value));
       touch();
       return;
     }
@@ -800,6 +820,201 @@ export class Rect extends Shape {
   }
 }
 
+// ---- Images and videos -----------------------------------------------------
+
+const warned = new Set<string>();
+function warnOnce(message: string): void {
+  if (warned.has(message)) return;
+  warned.add(message);
+  console.warn(message);
+}
+
+const imageSizes = new Map<string, number[]>();
+function imageSize(path: string): number[] {
+  let size = imageSizes.get(path);
+  if (!size) imageSizes.set(path, (size = probeImage(path)));
+  return size;
+}
+
+interface VideoInfo {
+  size: number[];
+  /** Seconds, or 0 when unknown. */
+  duration: number;
+  /** False only when the file is known to have no audio track. */
+  sound: boolean;
+}
+const videoInfos = new Map<string, VideoInfo>();
+function videoInfo(path: string): VideoInfo {
+  let info = videoInfos.get(path);
+  if (!info) {
+    const [width, height, duration, sound] = probeVideo(path) ?? [0, 0, 0, 1];
+    videoInfos.set(path, (info = { size: [width, height], duration, sound: sound !== 0 }));
+  }
+  return info;
+}
+
+/** A rectangle filled with a picture. The fill and stroke are drawn below it, as in Motion Canvas. */
+abstract class Media extends Rect {
+  /** Pixel size of the file. */
+  protected abstract fileSize(path: string): number[];
+  protected abstract drawMedia(x: number, y: number, w: number, h: number, radius: number, opacity: number, path: string): void;
+
+  protected path(): string | null {
+    const src = this.prop('src');
+    if (src === null || src === undefined || src === '') return null;
+    if (typeof src !== 'string') throw new Error(`"src" has to be the path of a file, not ${String(src)}`);
+    if (/^(https?|data|blob):/i.test(src)) throw new Error(`Only local files can be drawn: import "${src.slice(0, 80)}" from the project instead`);
+    return src;
+  }
+  naturalSize(): Vector2 { return new Vector2(this.intrinsicSize()); }
+  intrinsicSize(): [number, number] {
+    const path = this.path();
+    if (path === null) return [0, 0];
+    const [width, height] = this.fileSize(path);
+    return [width, height];
+  }
+  prop(name: string): any {
+    const value = super.prop(name);
+    if (name !== 'ratio' || value || (this.prop('width') !== null && this.prop('height') !== null)) return value;
+    const [width, height] = this.intrinsicSize();
+    return width > 0 && height > 0 ? width / height : null;
+  }
+
+  protected isLayered(shadow: Shadow | null): boolean {
+    return shadow !== null || this.prop('fill') !== null || this.strokeWidth() > 0;
+  }
+  protected paint(a: number, b: number, c: number, d: number, e: number, f: number, alpha: number, shadow: Shadow | null): void {
+    const path = this.path();
+    const own = clamp(0, 1, this.prop('alpha'));
+    if (path === null || !(own > 0) || !(this.w > 0 && this.h > 0)) {
+      super.paint(a, b, c, d, e, f, alpha, shadow);
+      return;
+    }
+    if (!this.prop('smoothing')) warnOnce('smoothing={false} is not supported by the native renderer: images are always smoothed');
+    const turned = b !== 0 || c !== 0 || a < 0 || d < 0;
+    if (turned) {
+      a = d = pushTurned(a, b, c, d, e, f, alpha);
+      alpha = 1;
+    }
+    const scale = Math.sqrt(a * d);
+    const w = this.w * a;
+    const h = this.h * d;
+    const x = e - w / 2;
+    const y = f - h / 2;
+    const radius = this.cornerRadius() * scale;
+    if (shadow) {
+      // The box casts the shadow, whatever is transparent in the picture.
+      const line = this.strokeWidth() * scale;
+      const color = fade(shadow.color, alpha * (this.prop('fill') === null ? own : 1));
+      native.boxShadow(x - line / 2, y - line / 2, w + line, h + line, radius > 0 ? radius + line / 2 : 0, shadow.dx, shadow.dy, shadow.blur, 0, color);
+    }
+    super.paint(a, 0, 0, d, e, f, alpha, null);
+    this.drawMedia(x, y, w, h, radius, alpha * own, path);
+    if (turned) native.popLayer();
+  }
+}
+
+export class Img extends Media {
+  protected fileSize(path: string): number[] { return imageSize(path); }
+  protected drawMedia(x: number, y: number, w: number, h: number, radius: number, opacity: number, path: string): void {
+    native.drawImage(x, y, w, h, radius, FIT_FILL, opacity, path);
+  }
+}
+
+/** What a playing video sounds like during one frame. */
+export interface Sound {
+  path: string;
+  /** Position in seconds, which keeps counting when the video loops or has ended. */
+  position: number;
+  loop: boolean;
+  duration: number;
+  volume: number;
+}
+
+export class Video extends Media {
+  private active = false;
+  /** Time without looping or stopping at the end: `base` plus the time since `baseFrame`. */
+  private reached = 0;
+  private base = 0;
+  private baseFrame = 0;
+  private rate = 1;
+
+  constructor({ play, ...props }: any = {}) {
+    super(props);
+    if (unwrap(play)) this.play();
+  }
+
+  protected fileSize(path: string): number[] {
+    const { size } = videoInfo(path);
+    if (!(size[0] > 0 && size[1] > 0)) throw new Error(`Cannot read the size of the video "${path}": check the file, or set both width and height`);
+    return size;
+  }
+  protected drawMedia(x: number, y: number, w: number, h: number, radius: number, opacity: number, path: string): void {
+    native.drawVideo(x, y, w, h, radius, FIT_FILL, opacity, this.getCurrentTime(), path);
+  }
+
+  private clampTime(time: number): number {
+    const duration = this.getDuration();
+    if (!(duration > 0)) return Math.max(0, time);
+    return this.prop('loop') ? ((time % duration) + duration) % duration : clamp(0, duration, time);
+  }
+  /** Length in seconds, or 0 when the file does not tell. */
+  getDuration(): number {
+    const path = this.path();
+    return path === null ? 0 : videoInfo(path).duration;
+  }
+  getCurrentTime(): number { return this.clampTime(this.prop('time')); }
+  isPlaying(): boolean { return this.active; }
+
+  play(): void {
+    // Such children are made when they are first drawn, and again after changes: they have no start time.
+    if (spawning) throw new Error('Videos cannot be played from children that are given as a function');
+    this.reached = this.base = this.getCurrentTime();
+    this.baseFrame = useScene().frame;
+    this.rate = this.prop('playbackRate');
+    this.active = true;
+    this.cell('time').write(this.reached);
+    playingVideos.add(this);
+  }
+  pause(): void {
+    this.active = false;
+    this.cell('time').write(this.getCurrentTime());
+    playingVideos.delete(this);
+  }
+  seek(time: number): void {
+    this.cell('time').write(this.clampTime(time));
+    if (this.active) this.play();
+  }
+
+  /** Moves a playing video on to the current frame. */
+  advance(): void {
+    const { frame, fps } = useScene();
+    const rate = this.prop('playbackRate');
+    if (rate !== this.rate) {
+      this.base = this.reached;
+      this.baseFrame = frame - 1;
+      this.rate = rate;
+    }
+    // Counted from the start, so that rounding does not add up.
+    this.reached = this.base + ((frame - this.baseFrame) * rate) / fps;
+    this.cell('time').write(this.clampTime(this.reached));
+  }
+  /** What can be heard from the current frame to the next one. */
+  sound(): Sound | null {
+    const path = this.path();
+    const volume = this.prop('volume');
+    if (path === null || !(volume > 0) || !videoInfo(path).sound) return null;
+    let root: Node = this;
+    while (root.up) root = root.up;
+    if (root !== useScene().view) return null;
+    if (this.prop('playbackRate') !== 1) {
+      warnOnce(`"${path}" is silent while its playbackRate is not 1: the native renderer cannot change the speed of sound`);
+      return null;
+    }
+    return { path, position: this.reached, loop: !!this.prop('loop'), duration: videoInfo(path).duration, volume };
+  }
+}
+
 export class Circle extends Shape {
   protected paint(a: number, b: number, c: number, d: number, e: number, f: number, alpha: number, shadow: Shadow | null): void {
     const fill: Color | Gradient | null = this.prop('fill');
@@ -1137,14 +1352,21 @@ export class Txt extends Shape {
 
 // ---- Signals on nodes ------------------------------------------------------
 
-for (const name of [...Object.keys(DEFAULTS), ...Object.keys(VECTORS), ...Object.keys(SPACINGS), ...Object.keys(ANCHORS), 'absolutePosition']) {
-  Object.defineProperty(Node.prototype, name, {
-    configurable: true,
-    get(this: Node) {
-      return this.signal(name);
-    },
-  });
+function defineSignals(type: { prototype: Node }, names: string[]): void {
+  for (const name of names) {
+    Object.defineProperty(type.prototype, name, {
+      configurable: true,
+      get(this: Node) {
+        return this.signal(name);
+      },
+    });
+  }
 }
+const mediaOnly = new Set([...MEDIA_PROPS, ...VIDEO_PROPS, 'time']);
+defineSignals(Node, Object.keys(DEFAULTS).filter(name => !mediaOnly.has(name)));
+defineSignals(Node, [...Object.keys(VECTORS), ...Object.keys(SPACINGS), ...Object.keys(ANCHORS), 'absolutePosition']);
+defineSignals(Img, MEDIA_PROPS);
+defineSignals(Video, [...MEDIA_PROPS, ...VIDEO_PROPS]);
 
 // ---- Scenes ----------------------------------------------------------------
 

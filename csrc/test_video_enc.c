@@ -1,6 +1,7 @@
 // Standalone test for video_enc: encodes 150 animated + 150 held 1080p30 frames, then
 // verifies the MP4 with ffprobe and compares decoded pixels against the source. Repeats the
-// clip with an audio track and with VFR holds.
+// clip with an audio track, with VFR holds and as HEVC, then checks constant quality and audio
+// mixing on small clips.
 //
 //   clang -O2 -Wall -Wextra csrc/video_enc.c csrc/test_video_enc.c -o /tmp/test_video_enc \
 //     -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
@@ -13,6 +14,8 @@
 // A second, renamed copy of the implementation gives the synthetic muxer test access to its
 // static functions without adding test hooks to the library.
 #define venc_open synth_venc_open
+#define venc_open_ex synth_venc_open_ex
+#define venc_add_audio_clip synth_venc_add_audio_clip
 #define venc_write_rgba synth_venc_write_rgba
 #define venc_repeat_last synth_venc_repeat_last
 #define venc_close synth_venc_close
@@ -21,6 +24,8 @@
 #define venc_last_error synth_venc_last_error
 #include "video_enc.c"
 #undef venc_open
+#undef venc_open_ex
+#undef venc_add_audio_clip
 #undef venc_write_rgba
 #undef venc_repeat_last
 #undef venc_close
@@ -38,6 +43,7 @@ enum { W = 1920, H = 1080, FPS = 30, ANIM = 150, HOLD = 150 };
 #define OUT "/tmp/test_video_enc.mp4"
 #define OUT_AUDIO "/tmp/test_video_enc_audio.mp4"
 #define OUT_VFR "/tmp/test_video_enc_vfr.mp4"
+#define OUT_HEVC "/tmp/test_video_enc_hevc.mp4"
 #define GENERATED_AUDIO "/tmp/test_video_enc_tone.wav"
 #define FRAME_BYTES ((size_t)W * H * 4)
 
@@ -177,9 +183,10 @@ static const char *audio_src(void) {
 }
 
 // The same 150 animated + 150 held frames as main, returning wall time in ms (0 = failed).
-static double encode_clip(const char *path, uint8_t *f, bool vfr, const char *audio) {
+static double encode_clip(const char *path, uint8_t *f, bool vfr, const char *audio,
+                          uint32_t codec) {
     double t0 = now_ms();
-    uint64_t h = open_path(path, W, H, FPS);
+    uint64_t h = venc_open_ex((const uint8_t *)path, strlen(path), W, H, FPS, 8000000, codec, 0);
     if (!h) return 0;
     int rc = venc_set_vfr_holds(h, vfr);
     if (audio && !rc) rc = attach(h, audio, 0);
@@ -211,7 +218,7 @@ static void expect(const char *info, const char *const *want, size_t n) {
 
 static void test_audio(uint8_t *f) {
     printf("\n=== audio mux ===\n");
-    double ms = encode_clip(OUT_AUDIO, f, false, audio_src());
+    double ms = encode_clip(OUT_AUDIO, f, false, audio_src(), 0);
     CHECK(ms > 0, "encode with audio (%.1f ms)", ms);
     char info[4096];
     probe(OUT_AUDIO,
@@ -265,7 +272,7 @@ static Timeline timeline(const char *path) {
 
 static void test_vfr(uint8_t *f, double cfr_ms, long long cfr_bytes) {
     printf("\n=== VFR holds ===\n");
-    double ms = encode_clip(OUT_VFR, f, true, NULL);
+    double ms = encode_clip(OUT_VFR, f, true, NULL, 0);
     CHECK(ms > 0, "encode with VFR holds");
     char info[4096];
     probe(OUT_VFR,
@@ -320,8 +327,9 @@ static void test_vfr_patterns(void) {
     remove(path);
 }
 
-// Stereo 16-bit WAV of `seconds`: silence with a 1 kHz tone from `on` to `off`.
-static void write_tone(const char *path, uint32_t rate, uint32_t seconds, double on, double off) {
+// Stereo 16-bit WAV of `seconds`: silence with a tone from `on` to `off`.
+static void write_wave(const char *path, uint32_t rate, uint32_t seconds, double on, double off,
+                       double hz, double amplitude) {
     const uint32_t n = rate * seconds, bytes = n * 4;
     uint32_t head[11] = {0x46464952, 36 + bytes, 0x45564157, 0x20746d66,     16, 2u << 16 | 1,
                          rate,       rate * 4,   16u << 16 | 4, 0x61746164, bytes};
@@ -330,10 +338,14 @@ static void write_tone(const char *path, uint32_t rate, uint32_t seconds, double
     fwrite(head, 4, 11, f);
     for (uint32_t i = 0; i < n; i++) {
         double t = (double)i / rate;
-        int16_t v = t >= on && t < off ? (int16_t)(16000 * sin(2 * M_PI * 1000 * t)) : 0;
+        int16_t v = t >= on && t < off ? (int16_t)(amplitude * sin(2 * M_PI * hz * t)) : 0;
         fwrite((int16_t[2]){v, v}, 2, 2, f);
     }
     fclose(f);
+}
+
+static void write_tone(const char *path, uint32_t rate, uint32_t seconds, double on, double off) {
+    write_wave(path, rate, seconds, on, off, 1000, 16000);
 }
 
 // Decoded tone onset/offset must land where offset_sec puts them.
@@ -379,6 +391,211 @@ static void test_audio_sync(void) {
               cases[i].offset, on, off, len, want_len);
     }
     remove(src);
+    remove(path);
+}
+
+// ---------------------------------------------------------------- HEVC, quality, mixing
+
+static void test_hevc(uint8_t *f, double h264_ms, long long h264_bytes) {
+    printf("\n=== HEVC ===\n");
+    const double ms = encode_clip(OUT_HEVC, f, false, NULL, 1);
+    CHECK(ms > 0, "encode HEVC");
+    char info[4096];
+    probe(OUT_HEVC,
+          "-count_frames -show_entries stream=codec_name,codec_tag_string,pix_fmt,color_range,"
+          "color_space,color_transfer,color_primaries,avg_frame_rate,duration,nb_read_frames "
+          "-of default=nw=1",
+          info, sizeof info);
+    printf("%s", info);
+    static const char *const want[] = {
+        "codec_name=hevc\n",      "codec_tag_string=hvc1\n", "pix_fmt=yuv420p\n",
+        "color_range=tv\n",       "color_space=bt709\n",     "color_transfer=bt709\n",
+        "color_primaries=bt709\n", "avg_frame_rate=30/1\n",  "duration=10.000000\n",
+        "nb_read_frames=300\n"};
+    expect(info, want, sizeof want / sizeof *want);
+    check_full_decode(OUT_HEVC);
+    check_decoded(OUT_HEVC, f, 0, 0);
+    check_decoded(OUT_HEVC, f, 75, 75);
+    check_decoded(OUT_HEVC, f, 299, ANIM - 1);
+    struct stat sb = {0};
+    stat(OUT_HEVC, &sb);
+    printf("H.264 %.1f ms, %lld bytes | HEVC %.1f ms, %lld bytes\n", h264_ms, h264_bytes, ms,
+           (long long)sb.st_size);
+}
+
+// Size of a textured 640x360 clip, or 0 on failure. Deliberately small and never near quality
+// 1: that mode has no bitrate ceiling.
+static long long encode_quality(uint32_t codec, float quality, uint32_t bitrate) {
+    enum { QW = 640, QH = 360 };
+    static uint8_t px[QW * QH * 4];
+    const char *path = "/tmp/test_video_enc_quality.mp4";
+    uint64_t h = venc_open_ex((const uint8_t *)path, strlen(path), QW, QH, FPS, bitrate, codec,
+                              quality);
+    int rc = !h;
+    for (int i = 0; i < 60 && !rc; i++) {
+        for (int y = 0; y < QH; y++)
+            for (int x = 0; x < QW; x++) {
+                uint8_t *p = px + (y * QW + x) * 4;
+                p[0] = (uint8_t)(128 + 60 * sin((x + i * 3) * 0.21));
+                p[1] = (uint8_t)(128 + 60 * sin((y - i * 2) * 0.17));
+                p[2] = (uint8_t)((x * y + i * 5) & 127);
+                p[3] = 255;
+            }
+        rc = venc_write_rgba(h, px, sizeof px);
+    }
+    rc = venc_close(h) || rc;
+    CHECK(rc == 0, "%s quality %.2f bitrate %u encodes %s", codec ? "HEVC" : "H.264",
+          (double)quality, bitrate, rc ? last_error(0) : "");
+    if (rc) return 0;
+    check_full_decode(path);
+    struct stat sb = {0};
+    stat(path, &sb);
+    remove(path);
+    return sb.st_size;
+}
+
+static void test_quality(void) {
+    printf("\n=== constant quality ===\n");
+    for (uint32_t codec = 0; codec < 2; codec++) {
+        const long long low = encode_quality(codec, 0.45f, 0);
+        const long long high = encode_quality(codec, 0.75f, 0);
+        CHECK(low > 0 && low * 3 < high * 2, "%s: quality 0.45 is %lld bytes, 0.75 is %lld",
+              codec ? "HEVC" : "H.264", low, high);
+    }
+    CHECK(encode_quality(0, 0.6f, 4000000) > 0, "quality and bitrate combine");
+
+    const char *p = "/tmp/venc_err.mp4";
+    static const struct {
+        uint32_t bitrate, codec;
+        float quality;
+        const char *why;
+    } bad[] = {{0, 0, -0.1f, "quality"}, {0, 0, 1.01f, "quality"},  {0, 1, NAN, "quality"},
+               {0, 0, 0.005f, "quality"}, {0, 2, 0, "codec"},       {100000001u, 1, 0, "bitrate"},
+               {100000001u, 1, 0.5f, "bitrate"}};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+        CHECK(venc_open_ex((const uint8_t *)p, strlen(p), 640, 360, FPS, bad[i].bitrate,
+                           bad[i].codec, bad[i].quality) == 0 &&
+                  strstr(last_error(0), bad[i].why),
+              "rejected: %s", last_error(0));
+}
+
+static int32_t add_clip(uint64_t h, const char *path, double start, double trim, double duration,
+                        float volume) {
+    return venc_add_audio_clip(h, (const uint8_t *)path, strlen(path), start, trim, duration,
+                               volume);
+}
+
+// Opens a small clip of `seconds`, to be finished by close_and_decode.
+static uint64_t open_still(const char *path, uint32_t seconds) {
+    static uint8_t px[320 * 180 * 4];
+    uint64_t h = open_path(path, 320, 180, FPS);
+    if (h && (venc_write_rgba(h, px, sizeof px) || venc_repeat_last(h, seconds * FPS - 1))) {
+        venc_close(h);
+        h = 0;
+    }
+    return h;
+}
+
+// Closes `h` and decodes its soundtrack to interleaved 16-bit PCM. Returns values per channel.
+static long close_and_decode(uint64_t h, const char *path, int channels, const int16_t **pcm) {
+    static uint8_t wav[4 << 20];
+    char args[256];
+    int st = -1;
+    const int rc = venc_close(h);
+    snprintf(args, sizeof args, "-v warning -xerror -i %s -c:a pcm_s16le -f wav -", path);
+    const size_t n = rc ? 0 : run("ffmpeg", args, wav, sizeof wav, &st);
+    const uint8_t *d = n ? memmem(wav, n, "data", 4) : NULL;
+    CHECK(rc == 0 && st == 0 && d, "mix encodes and decodes %s", rc ? last_error(0) : "");
+    if (!d) return 0;
+    *pcm = (const int16_t *)(const void *)(d + 8);
+    return (long)(wav + n - (d + 8)) / 2 / channels;
+}
+
+// Amplitude (full scale = 1) of one frequency between two times, left channel of stereo 44.1k.
+static double amplitude(const int16_t *s, double from, double to, double hz) {
+    const long a = lround(from * 44100), b = lround(to * 44100);
+    double re = 0, im = 0;
+    for (long i = a; i < b; i++) {
+        const double w = 2 * M_PI * hz * (double)i / 44100;
+        re += s[i * 2] * cos(w);
+        im += s[i * 2] * sin(w);
+    }
+    return 2 * hypot(re, im) / (double)(b - a) / 32768;
+}
+
+static void test_mix(void) {
+    printf("\n=== audio mixing ===\n");
+    const char *a = "/tmp/venc_mix_a.wav", *b = "/tmp/venc_mix_b.wav",
+               *path = "/tmp/venc_audio_mix.mp4", *clip = "/tmp/venc_audio_clip.mp4";
+    const int16_t *s = NULL;
+    write_wave(a, 44100, 3, 0, 3, 440, 16384);
+    write_wave(b, 48000, 3, 0, 3, 880, 16384);  // resampled to join a 44.1 kHz mix
+    uint64_t h = open_still(path, 5);
+    CHECK(h && add_clip(h, b, 1.5, 0, 0, 0.5f) == 0 && add_clip(h, a, 0, 0, 0, 1) == 0,
+          "schedule 440 Hz at 0..3 s and 880 Hz at 1.5..4.5 s, half volume");
+    long len = close_and_decode(h, path, 2, &s);
+    CHECK(len >= 5 * 44100 && len < 5 * 44100 + 1024, "mix lasts 5 s (%ld frames)", len);
+    static const struct {
+        double from, to, low, high;
+    } want[] = {{0.005, 0.03, 0.5, 0},     {0.1, 1.4, 0.5, 0},       {1.47, 1.495, 0.5, 0},
+                {1.505, 1.53, 0.5, 0.25},  {1.6, 2.9, 0.5, 0.25},    {2.97, 2.995, 0.5, 0.25},
+                {3.005, 3.03, 0, 0.25},    {3.1, 4.4, 0, 0.25},      {4.47, 4.495, 0, 0.25},
+                {4.51, 4.535, 0, 0}};
+    for (size_t i = 0; len && i < sizeof want / sizeof *want; i++) {
+        const double lo = amplitude(s, want[i].from, want[i].to, 440),
+                     hi = amplitude(s, want[i].from, want[i].to, 880);
+        CHECK(fabs(lo - want[i].low) < 0.02 && fabs(hi - want[i].high) < 0.02,
+              "%.3f..%.3f s: 440 Hz %.3f (want %.2f), 880 Hz %.3f (want %.2f)", want[i].from,
+              want[i].to, lo, want[i].low, hi, want[i].high);
+    }
+    check_full_decode(path);
+
+    // The sound of an MP4, trimmed on both sides: its tone at 1..1.5 s lands at 0.8..1.0 s.
+    write_tone(a, 44100, 3, 1, 1.5);
+    h = open_still(clip, 3);
+    CHECK(h && attach(h, a, 0) == 0 && venc_close(h) == 0, "make an MP4 with sound");
+    h = open_still(path, 2);
+    CHECK(h && add_clip(h, clip, 0.3, 0.5, 0.7, 1) == 0 && add_clip(h, a, 0, 9, 0, 1) == 0 &&
+              add_clip(h, a, 99, 0, 0, 1) == 0 && add_clip(h, a, 0, 0, 0, 0) == 0,
+          "mix it with clips that are past their end, past the video, and muted");
+    len = close_and_decode(h, path, 2, &s);
+    long first = -1, last = -1;
+    for (long i = 0; i < len; i++)
+        if (abs(s[i * 2]) > 4000) {
+            if (first < 0) first = i;
+            last = i;
+        }
+    CHECK(fabs((double)first / 44100 - 0.8) < 0.002 && fabs((double)last / 44100 - 1) < 0.002,
+          "MP4 sound at %.4f..%.4f s", (double)first / 44100, (double)last / 44100);
+
+    // Twice full scale: the limiter must keep a pure tone instead of clipping it square.
+    write_wave(a, 44100, 3, 0, 3, 440, 32000);
+    h = open_still(path, 3);
+    CHECK(h && add_clip(h, a, 0, 0, 0, 1) == 0 && add_clip(h, a, 0, 0, 1.5, 1) == 0,
+          "two full-scale clips at once");
+    len = close_and_decode(h, path, 2, &s);
+    if (len) {
+        const double loud = amplitude(s, 0.5, 1.4, 440), third = amplitude(s, 0.5, 1.4, 1320),
+                     after = amplitude(s, 2.5, 2.9, 440);
+        CHECK(loud > 0.93 && loud < 1.03 && third < 0.03,
+              "limited to %.3f with %.3f third harmonic (clipping gives about 0.2)", loud, third);
+        CHECK(fabs(after - 32000.0 / 32768) < 0.02, "full level %.3f after the overlap", after);
+    }
+
+    h = open_still(path, 1);
+    CHECK(h && add_clip(h, OUT, 0, 0, 0, 1) == VENC_NO_AUDIO_TRACK, "silent MP4: %s",
+          last_error(h));
+    CHECK(add_clip(h, a, -1, 0, 0, 1) < 0 && add_clip(h, a, 0, NAN, 0, 1) < 0 &&
+              add_clip(h, a, 0, 0, NAN, 1) < 0 && add_clip(h, a, 0, 0, 0, -1) < 0 &&
+              add_clip(h, a, 0, 0, 0, NAN) < 0 && add_clip(h, "/nonexistent.mp3", 0, 0, 0, 1) < 0,
+          "invalid clips are rejected: %s", last_error(h));
+    CHECK(venc_close(h) == 0, "the encoder survives rejected clips");
+    h = open_still(path, 1);
+    CHECK(h && add_clip(h, a, 0, 0, 0, 1) == 0 && remove(a) == 0 && venc_close(h) != 0 &&
+              strstr(last_error(0), a),
+          "a source that vanishes fails the close: %s", last_error(0));
+    remove(b);
+    remove(clip);
     remove(path);
 }
 
@@ -541,7 +758,10 @@ int main(void) {
     write_tone(GENERATED_AUDIO, 44100, 45, 0, 45);
     test_audio(f);
     test_vfr(f, cfr_ms, cfr_bytes);
+    test_hevc(f, cfr_ms, cfr_bytes);
     free(f);
+    test_quality();
+    test_mix();
     test_audio_sync();
     test_vfr_patterns();
     remove(GENERATED_AUDIO);

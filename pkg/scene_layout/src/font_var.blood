@@ -1,0 +1,125 @@
+namespace scene_layout
+
+// Advances of variable fonts: `fvar` and `avar` place a weight in the design space, `HVAR` tells how
+// advances move there. `pkg/raster` does the same for the glyphs it paints.
+
+const WGHT: u64 = 0x77676874
+
+priv fn f2dot14(d: [u8], at: u64) -> f64 { i16_at(d, at).to_f64() / 16384.0 }
+priv fn fixed(d: [u8], at: u64) -> f64 { i16_at(d, at).to_f64() + u16_at(d, at + 2).to_f64() / 65536.0 }
+
+/// Advance of every glyph at `weight`, or nothing where the plain metrics apply.
+fn varied_advances(d: [u8], weight: u16) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let hvar = find_table(d, b"HVAR")
+    if weight == 0 || hvar == 0 { return out }
+    let coords = weight_coords(d, weight)
+    if coords.is_empty() { return out }
+    let hmtx = find_table(d, b"hmtx")
+    let metrics = u16_at(d, find_table(d, b"hhea") + 34)
+    if hmtx == 0 || metrics == 0 { return out }
+    let store = hvar + u32_at(d, hvar + 4)
+    let map = u32_at(d, hvar + 8)
+    for g in 0..u16_at(d, find_table(d, b"maxp") + 4) {
+        let base = u16_at(d, hmtx + std.num.min(g, metrics - 1) * 4).to_f64()
+        let (outer, inner) = if map == 0 { (0u64, g) } else { delta_index(d, hvar + map, g) }
+        out.push(std.f64.floor(base + store_delta(d, coords, store, outer, inner) + 0.5).to_i32())
+    }
+    out
+}
+
+/// Normalized coordinates of `weight`, one per axis; empty at the default position.
+priv fn weight_coords(d: [u8], weight: u16) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let fvar = find_table(d, b"fvar")
+    if fvar == 0 { return out }
+    let avar = find_table(d, b"avar")
+    let map = avar + 8
+    let moved = false
+    for i in 0..u16_at(d, fvar + 8) {
+        let axis = fvar + u16_at(d, fvar + 4) + i * u16_at(d, fvar + 10)
+        let lo = fixed(d, axis + 4)
+        let default = fixed(d, axis + 8)
+        let hi = fixed(d, axis + 12)
+        let n: f64 = 0.0
+        if u32_at(d, axis) == WGHT {
+            let v = std.f64.max(std.f64.min(weight.to_f64(), hi), lo)
+            if v < default { n = (v - default) / (default - lo) }
+            if v > default { n = (v - default) / (hi - default) }
+        }
+        if avar != 0 {
+            let count = u16_at(d, map)
+            for j in 1..std.num.max(count, 1) {
+                let p = map + 2 + (j - 1) * 4
+                let x0 = f2dot14(d, p)
+                let x1 = f2dot14(d, p + 4)
+                if n >= x0 && n <= x1 && x1 > x0 {
+                    n = f2dot14(d, p + 2) + (f2dot14(d, p + 6) - f2dot14(d, p + 2)) * (n - x0) / (x1 - x0)
+                    break
+                }
+            }
+            map = map + 2 + count * 4
+        }
+        if n != 0.0 { moved = true }
+        out.push(n)
+    }
+    if !moved { out.clear() }
+    out
+}
+
+/// How much a region counts at `coord` on one axis.
+priv fn tent(start: f64, peak: f64, end: f64, coord: f64) -> f64 {
+    if peak == 0.0 || coord == peak { return 1.0 }
+    if coord <= start || coord >= end { return 0.0 }
+    if coord < peak { (coord - start) / (peak - start) } else { (end - coord) / (end - peak) }
+}
+
+/// Signed big-endian integer of `size` bytes: 1, 2 or 4.
+priv fn signed_at(d: [u8], at: u64, size: u64) -> f64 {
+    if size == 2 { return i16_at(d, at).to_f64() }
+    if size == 4 { return i16_at(d, at).to_f64() * 65536.0 + u16_at(d, at + 2).to_f64() }
+    if at >= d.len() { return 0.0 }
+    let v = d[at].to_f64()
+    if v >= 128.0 { v - 256.0 } else { v }
+}
+
+/// A value from an item variation store.
+priv fn store_delta(d: [u8], coords: [f64], store: u64, outer: u64, inner: u64) -> f64 {
+    if outer >= u16_at(d, store + 6) { return 0.0 }
+    let regions = store + u32_at(d, store + 2)
+    let data = store + u32_at(d, store + 8 + outer * 4)
+    if inner >= u16_at(d, data) { return 0.0 }
+    let words = u16_at(d, data + 2)
+    let small: u64 = if words & 0x8000 != 0 { 2 } else { 1 }
+    let n = u16_at(d, data + 4)
+    let wide = std.num.min(words & 0x7FFF, n)
+    let p = data + 6 + n * 2 + inner * (n + wide) * small
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let at = regions + 4 + u16_at(d, data + 6 + i * 2) * coords.len() * 6
+        let k: f64 = 1.0
+        for c in coords {
+            k = k * tent(f2dot14(d, at), f2dot14(d, at + 2), f2dot14(d, at + 4), c)
+            at = at + 6
+        }
+        let size = if i < wide { small * 2 } else { small }
+        if k != 0.0 { sum = sum + k * signed_at(d, p, size) }
+        p = p + size
+    }
+    sum
+}
+
+/// Outer and inner index of a glyph in a delta set index map.
+priv fn delta_index(d: [u8], map: u64, glyph: u64) -> (u64, u64) {
+    if map + 2 > d.len() { return (0, glyph) }
+    let entry = d[map + 1].to_u64()
+    let wide = d[map] == 1
+    let count = if wide { u32_at(d, map + 2) } else { u16_at(d, map + 2) }
+    if count == 0 { return (0, glyph) }
+    let size = ((entry >> 4) & 3) + 1
+    let p = map + (if wide { 6 } else { 4 }) + std.num.min(glyph, count - 1) * size
+    let e: u64 = 0
+    for i in p..p + size { e = (e << 8) | (if i < d.len() { d[i].to_u64() } else { 0 }) }
+    let bits = (entry & 15) + 1
+    (e >> bits, e & ((1u64 << bits) - 1))
+}

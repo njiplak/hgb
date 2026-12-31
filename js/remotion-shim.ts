@@ -1,33 +1,20 @@
 // Clean-room implementation of the Remotion API used by compositions, written
 // from the public documentation. Also installs the entry points that
 // csrc/qjs_bridge.c calls (globalThis.__sirHost).
-import { collectTree, createContext, drawTree, ELEMENT } from "./core";
+import { collectTree, drawTree, ELEMENT } from "./core";
+import { customFaces, setRendering } from "./fonts";
+import { collectAudio } from "./media";
 import { setViewport } from "./style";
+import { type Timeline, timeline, TimelineContext, type VideoConfig } from "./timeline";
 
 export { Easing, interpolate, measureSpring, spring } from "./animation";
 export type { SpringConfig } from "./animation";
+export { Audio, Img, OffthreadVideo, Video } from "./media";
+export type { VideoConfig } from "./timeline";
 
 const element = (type: any, props: any) => ({ $$typeof: ELEMENT, type, props, key: null });
 
 // ---- Timeline --------------------------------------------------------------
-
-export type VideoConfig = {
-  id: string;
-  width: number;
-  height: number;
-  fps: number;
-  durationInFrames: number;
-  defaultProps: any;
-  props: any;
-};
-type Timeline = { frame: number; config: VideoConfig };
-const TimelineContext = createContext<Timeline | null>(null);
-
-function timeline(hook: string): Timeline {
-  const current = TimelineContext.current;
-  if (current === null) throw new Error(`${hook} can only be called inside a composition`);
-  return current;
-}
 
 export const useCurrentFrame = (): number => timeline("useCurrentFrame()").frame;
 export const useVideoConfig = (): VideoConfig => timeline("useVideoConfig()").config;
@@ -64,7 +51,8 @@ function enter(props: any): Timeline | null {
       durationInFrames: durationInFrames === Infinity ? config.durationInFrames : durationInFrames,
     };
   }
-  return { frame: typeof freeze === "number" ? freeze : frame + trimBefore, config };
+  const frozen = typeof freeze === "number";
+  return { frame: frozen ? freeze : frame + trimBefore, config, frozen: frozen || parent.frozen };
 }
 
 export function Sequence(props: any): any {
@@ -97,7 +85,9 @@ export function AbsoluteFill(props: any): any {
   return box;
 }
 
-export const staticFile = (path: string): string => "/public/" + path.replace(/^\/+/, "");
+// Set by js/bundle.mjs to the public/ folder of the project, or "" when there is none.
+declare const __HGB_PUBLIC_DIR__: string;
+export const staticFile = (path: string): string => (__HGB_PUBLIC_DIR__ || "/public") + "/" + path.replace(/^\/+/, "");
 
 // ---- Compositions ----------------------------------------------------------
 
@@ -184,7 +174,7 @@ async function resolve(composition: CompositionProps, input: any): Promise<Resol
 
 // ---- Host entry points -----------------------------------------------------
 // prepare() may finish asynchronously; the bridge drains the job queue before
-// calling list() or render().
+// calling list(), render() or audioClips().
 
 let resolved: Resolved[] | null = null;
 let failure: { error: unknown } | null = null;
@@ -233,11 +223,29 @@ function settled(): Resolved[] {
       throw new Error(`Frame ${frame} is outside "${config.id}" (0..${config.durationInFrames - 1})`);
     }
     setViewport(config.width, config.height);
-    TimelineContext.current = { frame, config };
-    try {
-      drawTree(element(component, config.props), config.width, config.height);
-    } finally {
-      TimelineContext.current = null;
-    }
+    atFrame(frame, config, () => drawTree(element(component, config.props), config.width, config.height));
+  },
+  fonts(): string {
+    // Components around <Composition> may load fonts, too.
+    getCompositions();
+    return JSON.stringify(customFaces());
+  },
+  audioClips(): string {
+    const { component, config } = settled()[0];
+    const tree = element(component, config.props);
+    return JSON.stringify(
+      collectAudio(config.durationInFrames, config.fps, (frame) => atFrame(frame, config, () => collectTree(tree))),
+    );
   },
 };
+
+function atFrame(frame: number, config: VideoConfig, run: () => void): void {
+  TimelineContext.current = { frame, config, frozen: false };
+  setRendering(true);
+  try {
+    run();
+  } finally {
+    setRendering(false);
+    TimelineContext.current = null;
+  }
+}

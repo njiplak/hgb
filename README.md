@@ -31,7 +31,7 @@ The name is short for hemoglobin, the pigment that gives blood its color.
 +--------------------------------------------------+
                       v
 +--------------------------------------------------+
-|  VideoToolbox H.264 + AudioToolbox AAC + muxer   |
+|  VideoToolbox H.264/HEVC + AudioToolbox + muxer  |
 +--------------------------------------------------+
                       v
                    out.mp4
@@ -41,7 +41,7 @@ The name is short for hemoglobin, the pigment that gives blood its color.
 
 Three Remotion compositions from [examples/](examples/), 1920x1080 at 30 fps, rendered by Remotion 4.0.552
 and by `hgb` in turns, in one session. Every number is a median with its (min–max), and
-`bun bench.mjs` repeats all of them. Raw data: [examples/baseline/comparison.json](examples/baseline/comparison.json).
+`bun bench.mjs` repeats all of them. They were measured with hgb 0.1.0, in H.264. Raw data: [examples/baseline/comparison.json](examples/baseline/comparison.json).
 
 ### Render time
 
@@ -143,11 +143,12 @@ to Inter. The MP4s also go through a BT.709 color conversion, which these PNGs d
 - Remotion ran with its defaults (concurrency 5 here, JPEG frames, CRF 18), `hgb` with 2 painting threads.
 - The three compositions use only what `hgb` supports, and `hgb` was tuned against the first two. They are
   text and flat shapes; they say nothing about footage, images or 3D.
+- HEVC and `--quality`, new in 0.2.0, aren't benchmarked here either.
 - Motion Canvas isn't benchmarked here.
 
 ### Where Remotion and Motion Canvas still win
 
-- **Everything a browser can draw**: full CSS, SVG, canvas, WebGL, Lottie, images and `<Video>`. `hgb`
+- **Everything a browser can draw**: full CSS and SVG, canvas, WebGL, Lottie, files from the web. `hgb`
   supports a [subset](#what-works), and text only looks almost the same.
 - **Live preview** in Remotion Studio and the Motion Canvas editor. `hgb` has no preview.
 - **Platforms**: Linux, Windows, and Lambda for Remotion. `hgb` runs on Apple Silicon Macs only.
@@ -216,6 +217,9 @@ the path of its entry point, from any folder.
 ./out/hgb list   js/fixtures/mc/project.ts
 ./out/hgb render js/fixtures/mc/project.ts mc-fixture -o out/mc.mp4 --vfr-holds
 
+# HEVC at constant quality: much smaller files for flat graphics
+./out/hgb render examples/src/index.ts HgbLaunch --codec hevc --quality 0.65 -o out/launch-hevc.mp4
+
 # Compare 17 keyframes with Remotion's own
 ./out/hgb verify examples/src/index.ts
 ```
@@ -229,13 +233,16 @@ hgb render examples/launch/project.ts hgb-launch --audio out/hgb-launch-audio.wa
 ```
 
 It is much heavier than the benchmarked videos, with projected 3D and large glows. On an Apple M5 its
-1,261 frames take 18 to 20 s (64 to 70 fps), and memory peaks at around 750 MB.
+1,261 frames take about 20 s (62 to 64 fps), and memory peaks at around 400 MB.
 
 | Option | Meaning |
 |---|---|
+| `--codec h264\|hevc` | H.264 by default. HEVC makes much smaller files of flat graphics, but fewer players open it |
+| `--quality Q` | Constant quality from 0.01 to 0.90 instead of a bitrate (default 0.65 with `--codec hevc`). Higher values are refused, to protect the hardware encoder |
 | `--bitrate BPS` | Video bitrate, a target of 8 Mbps by default and 100 Mbps at most. Flat, slide-like videos often look fine with much less |
 | `--vfr-holds` | Store still stretches as long frames: faster and smaller, with a variable frame rate |
-| `--audio PATH`, `--no-audio` | Replace or drop the sound track |
+| `--audio PATH`, `--no-audio` | Replace or drop all sound of the project |
+| `--font PATH` | A TTF for Motion Canvas text that names it in `fontFamily`; repeat it for more. Remotion projects use `loadFont()` |
 | `--props JSON` | Remotion input props |
 | `--threads N` | Painting threads (default 2: the encoder is usually the bottleneck) |
 | `--engine NAME` | `remotion` or `motion-canvas`, when detection from the entry point is wrong |
@@ -247,25 +254,34 @@ It is much heavier than the benchmarked videos, with projected 3D and large glow
 **Remotion**: `Composition`, `Sequence`, `AbsoluteFill`, `Folder`, `interpolate`, `spring`, `Easing`,
 `useCurrentFrame`, `useVideoConfig`, `calculateMetadata`, input props; inline styles with block and flex
 layout, absolute positioning, wrapped text, linear gradients, borders, rounded corners, shadows, opacity
-and 2D transforms.
+and 2D transforms. Also:
 
-**Motion Canvas**: `Node`, `Layout`, `Rect`, `Circle`, `Line`, `Path`, `Txt`; signals, refs, tweens,
-threads and flow control, easings, time events; gradients, dashes, arrows, shadows, clipping, blur, and
-the project's audio.
+- `<Img>` with PNG, JPEG, WebP and BMP files, and `objectFit`
+- `<Video>` and `<OffthreadVideo>` with H.264 and HEVC files, decoded in hardware without FFmpeg
+- `<Audio>`, and the sound of videos: any number of clips with trims, loops and changing volume, mixed into
+  one AAC track
+- inline `<svg>` with paths, basic shapes, groups, strokes, dashes and transforms
+- your own TTF files through `loadFont()` of `@remotion/fonts`, variable fonts included
+
+**Motion Canvas**: `Node`, `Layout`, `Rect`, `Circle`, `Line`, `Path`, `Txt`, `Img`, `Video`; signals, refs, tweens,
+threads and flow control, easings, time events; gradients, dashes, arrows, shadows, clipping, blur; the
+project's audio mixed with that of its videos; and your own TTF files with `--font`.
 
 ## Limitations
 
-- **macOS only.** Encoding uses VideoToolbox and AudioToolbox, and Motion Canvas text is measured with
+- **macOS 15 or later on Apple Silicon only.** Encoding uses VideoToolbox and AudioToolbox, and Motion Canvas text is measured with
   CoreText.
-- **A subset of CSS and React.** No class names, stylesheets, images, video, SVG or canvas elements, and no
-  state updates or effects: a frame has to follow from `useCurrentFrame()`. Remotion's `<Audio>` isn't
-  supported; use `--audio`.
-- **A subset of Motion Canvas.** No `Img`, `Video`, `Code` or `Latex`, no flex wrapping, and no gradients on
+- **A subset of CSS and React.** Inline styles only: no `className`, stylesheets or canvas elements, and no
+  state updates or effects: a frame has to follow from `useCurrentFrame()`.
+- **A subset of SVG.** Gradients, patterns, `<text>`, `<filter>`, masks and clip paths are refused.
+- **Local media only.** Remote URLs are refused. The EXIF orientation of photos is ignored. Sound with a
+  `playbackRate` other than 1 is left out, with a note.
+- **A subset of Motion Canvas.** No `Code` or `Latex`, no flex wrapping, and no gradients on
   lines or text. Transitions between scenes aren't supported.
-- **Known fonts only.** Remotion text is always Inter. Motion Canvas has a sans-serif (Inter, or
-  `--sans-font`), a monospace (JetBrains Mono if installed, otherwise Courier New) and a serif family (STIX
-  Two Text).
-- **H.264 in MP4 only.**
+- **Fonts come from files.** Text whose font isn't loaded is Inter in Remotion. Motion Canvas then has a
+  sans-serif (Inter, or `--sans-font`), a monospace (JetBrains Mono if installed, otherwise Courier New) and a
+  serif family (STIX Two Text). Google Fonts have to be downloaded first.
+- **H.264 or HEVC in MP4 only.**
 
 Most unsupported features stop the render with an error instead of drawing something else.
 
@@ -279,6 +295,7 @@ blood test --release
 
 - [docs/CONTRACT.md](docs/CONTRACT.md): the architecture, the `SIR1` scene format and the C bridges
 - [docs/MOTION_CANVAS_CONTRACT.md](docs/MOTION_CANVAS_CONTRACT.md): the `DLR1` draw list, fonts and audio
+- [docs/V02_CONTRACT.md](docs/V02_CONTRACT.md): images, video, SVG, custom fonts, HEVC and the audio mixer
 - `csrc/test_*.c`: standalone checks of the C code; each file starts with its build command
 
 ## License

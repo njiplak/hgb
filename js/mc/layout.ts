@@ -1,7 +1,7 @@
 // Flexbox for `layout` nodes, and line layout for text. Boxes are border boxes;
 // a node's position is its center relative to the center of its parent.
 import { currentVersion } from './core';
-import { fontMetrics, measureText } from './dlr1';
+import { findFamily, fontMetrics, measureText } from './dlr1';
 
 export interface LayoutBox {
   /** Own property value or the property's default; fonts are inherited. */
@@ -12,6 +12,8 @@ export interface LayoutBox {
   up: LayoutBox | null;
   /** Size of the content for nodes that measure themselves (lines and paths). */
   contentSize?(): [number, number];
+  /** Size when neither width nor height is set (images and videos). */
+  intrinsicSize?(): [number, number];
   segments?(): TextSegment[];
   // Results
   w: number;
@@ -43,12 +45,27 @@ export interface TextLine {
 
 const families = new Map<string, number>();
 
-/** 0 = sans, 1 = mono, 2 = math serif. */
+const BUILT_IN = /mono|menlo|courier|consolas|stix|katex|georgia|times|cambria|serif|^inter$/i;
+
+/** The first registered custom font in the list, unless a built-in family comes before it. */
+function customFamily(css: string): number {
+  for (const part of css.split(',')) {
+    const name = part.trim().replace(/^(['"])(.*)\1$/, '$2');
+    const id = findFamily(name);
+    if (id >= 0 || BUILT_IN.test(name)) return id;
+  }
+  return -1;
+}
+
+/** 0 = sans, 1 = mono, 2 = math serif, 3 and up = custom fonts. */
 export function familyId(css: string): number {
   let id = families.get(css);
   if (id === undefined) {
     const names = css.toLowerCase();
-    id = /mono|menlo|courier|consolas/.test(names)
+    const custom = customFamily(css);
+    id = custom >= 0
+      ? custom
+      : /mono|menlo|courier|consolas/.test(names)
       ? 1
       : /stix|katex|georgia|times|cambria|(^|[^-])\bserif/.test(names.replace(/sans-serif/g, ''))
         ? 2
@@ -78,11 +95,14 @@ const DEVICE_PIXELS = 2;
 const roundUp = (value: number) => Math.floor(value + 0.5 + 1e-6);
 
 const metricsCache = new Map<number, number[]>();
-/** Font metrics can change when fonts are registered. */
-export const forgetFonts = () => metricsCache.clear();
+/** Families and metrics can change when fonts are registered. */
+export const forgetFonts = () => {
+  families.clear();
+  metricsCache.clear();
+};
 
 function metrics(family: number, italic: number, weight: number): number[] {
-  const key = weight * 8 + family * 2 + italic;
+  const key = weight * 512 + family * 2 + italic;
   let value = metricsCache.get(key);
   if (!value) metricsCache.set(key, (value = fontMetrics(family, italic, weight)));
   return value;
@@ -165,6 +185,7 @@ const clampSize = (value: number, min: number, max: number) => Math.max(max === 
 function solve(node: LayoutBox, enabled: boolean, fullW: number, fullH: number, forceW: number, forceH: number): void {
   let w = forceW === forceW ? forceW : resolveLength(node.prop('width'), fullW);
   let h = forceH === forceH ? forceH : resolveLength(node.prop('height'), fullH);
+  if (node.intrinsicSize && w !== w && h !== h) [w, h] = node.intrinsicSize();
   const ratio = node.prop('ratio');
   if (ratio) {
     if (w !== w && h === h) w = h * ratio;
@@ -230,8 +251,8 @@ function solve(node: LayoutBox, enabled: boolean, fullW: number, fullH: number, 
   if (free > 1e-9 || free < -1e-9) {
     let weight = 0;
     const share = kids.map((kid, i) => {
-      // Fixed sizes and text never shrink below their content.
-      const fixed = kid.isText || kid.prop(row ? 'width' : 'height') !== null;
+      // Fixed sizes, text and media never shrink below their content.
+      const fixed = kid.isText || !!kid.intrinsicSize || kid.prop(row ? 'width' : 'height') !== null;
       const value = free > 0 ? kid.prop('grow') : fixed ? 0 : kid.prop('shrink') * main[i];
       weight += value;
       return value;

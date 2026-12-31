@@ -1,0 +1,356 @@
+namespace scene_layout
+
+
+/// An image with natural size `w` x `h`.
+priv fn image(w: f32, h: f32) -> SceneNode {
+    SceneNode { kind: NodeKind.Image, display: Display.InlineBlock, col_gap: w, row_gap: h, src: "/a.png" }
+}
+
+priv fn media_scene() -> SceneDoc {
+    let d = canvas(640, 360)
+    d.add(0, SceneNode { kind: NodeKind.Image, object_fit: 3, src: "/tmp/é.png", border_radius: 4.0 })
+    d.add(0, SceneNode {
+        kind: NodeKind.Video, object_fit: 2, src: "/tmp/v.mp4", muted: true, volume: 0.25, time_sec: 1.0 / 3.0,
+        shadow: .Some(BoxShadow { dx: 1.0, dy: 2.0, blur: 3.0, spread: 4.0, color: 5 }),
+    })
+    d.add(0, SceneNode {
+        kind: NodeKind.Svg, view_x: -1.0, view_y: 2.0, view_w: 30.0, view_h: 40.0, dlr_bytes: [1, 2, 3],
+        transform: .Some(Transform2D { m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, tx: 9.0, ty: 0.0 }),
+    })
+    d.text(0, "after")
+    d
+}
+
+test "media nodes round trip" {
+    let bytes = encode_sir(media_scene())
+    let doc = decode_sir(bytes)?
+    assert encode_sir(doc) == bytes && doc.nodes.len() == 5
+    let image = doc.nodes[1]
+    assert image.kind == NodeKind.Image && image.object_fit == 3 && image.src == "/tmp/é.png"
+    let video = doc.nodes[2]
+    assert video.kind == NodeKind.Video && video.object_fit == 2 && video.muted && video.volume == 0.25
+    assert video.time_sec == 1.0 / 3.0 && video.src == "/tmp/v.mp4" && video.shadow.is_some()
+    let svg = doc.nodes[3]
+    assert svg.kind == NodeKind.Svg && svg.view_x == -1.0 && svg.view_y == 2.0 && svg.view_w == 30.0 && svg.view_h == 40.0
+    assert svg.dlr_bytes.len() == 3 && doc.nodes[4].text == "after"
+}
+
+test "media payloads and font bytes sit where the contract puts them" {
+    let d = canvas(64, 32)
+    d.add(0, SceneNode {
+        kind: NodeKind.Video, object_fit: 1, muted: true, volume: 0.5, time_sec: 2.5, src: "ab", font_family: 7, font_style: 1,
+    })
+    let b = encode_sir(d)
+    let at = 20u64 + 132
+    assert b[at] == 3 && b[at + 126] == 7 && b[at + 127] == 1
+    let p = at + 132
+    assert b[p] == 1 && b[p + 1] == 1
+    assert std.f32.from_bits(std.bytes.load_u32_le(b, p + 2)) == 0.5
+    assert std.f64.from_bits(std.bytes.load_u64_le(b, p + 6)) == 2.5
+    assert std.bytes.load_u32_le(b, p + 14) == 2 && b.len() == p + 20
+}
+
+
+test "damaged media nodes are refused" {
+    let good = encode_sir(media_scene())
+    for n in 0..good.len() { assert error_of(good.view_of()[0..n]).is_some() }
+    let first = 20u64 + 132
+    let fit = good.clone()
+    fit[first + 132] = 4
+    assert error_of(fit) == .Some(LayoutError.BadEnum { node: 1 })
+    let style = good.clone()
+    style[first + 127] = 2
+    assert error_of(style) == .Some(LayoutError.BadEnum { node: 1 })
+    let text = good.clone()
+    text[first + 132 + 5] = 0xFF
+    assert error_of(text) == .Some(LayoutError.BadUtf8 { node: 1 })
+    // Media has no children.
+    let d = canvas(64, 32)
+    let i = d.add(0, image(1.0, 1.0))
+    d.text(i, "x")
+    assert error_of(encode_sir(d)) == .Some(LayoutError.BadParent { node: 2 })
+}
+
+/// Boxes of all images, videos and drawings.
+priv fn boxes(d: SceneDoc) -> Vec<[f64; 4]> needs { std.sys.Fs } fails { std.sys.IoError, LayoutError } {
+    let out: Vec<[f64; 4]> = []
+    for cmd in layout_sir(encode_sir(d), load_fonts()?)?.cmds {
+        match cmd {
+            DrawCmd.DrawImage { x, y, w, h, .. } | DrawCmd.DrawVideo { x, y, w, h, .. } | DrawCmd.SvgEmbed { x, y, w, h, .. } => {
+                out.push([x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64()])
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn is_at(b: [f64; 4], x: f64, y: f64, w: f64, h: f64) -> bool {
+    near(b[0], x, 0.01) && near(b[1], y, 0.01) && near(b[2], w, 0.01) && near(b[3], h, 0.01)
+}
+
+test "auto sizes keep the aspect ratio" {
+    provide { std.sys.Host } {
+        let d = canvas(1000, 1000)
+        let block = d.add(0, SceneNode { position: Position.Absolute, left: 0.0, top: 0.0, width: px(500.0), height: px(600.0) })
+        let sized = [
+            image(400.0, 200.0),
+            SceneNode { width: px(100.0), ..image(400.0, 200.0) },
+            SceneNode { height: px(100.0), ..image(400.0, 200.0) },
+            SceneNode { width: pct(50.0), ..image(400.0, 200.0) },
+            SceneNode { height: pct(10.0), ..image(400.0, 200.0) },
+            SceneNode { max_width: 50.0, ..image(400.0, 200.0) },
+            SceneNode { width: px(30.0), height: px(40.0), ..image(400.0, 200.0) },
+        ]
+        for i in 0..sized.len() { d.add(block, SceneNode { display: Display.Block, ..sized[i].clone() }) }
+        let b = boxes(d)?
+        assert is_at(b[0], 0.0, 0.0, 400.0, 200.0)
+        assert is_at(b[1], 0.0, 200.0, 100.0, 50.0)
+        assert is_at(b[2], 0.0, 250.0, 200.0, 100.0)
+        assert is_at(b[3], 0.0, 350.0, 250.0, 125.0)
+        assert is_at(b[4], 0.0, 475.0, 120.0, 60.0)
+        assert is_at(b[5], 0.0, 535.0, 50.0, 25.0)
+        assert is_at(b[6], 0.0, 560.0, 30.0, 40.0)
+    }
+}
+
+test "media in flex and absolute containers" {
+    provide { std.sys.Host } {
+        let d = canvas(1000, 500)
+        // Stretched to the height of a row, the width follows.
+        let row = d.add(0, SceneNode { position: Position.Absolute, left: 0.0, top: 0.0, width: px(1000.0), height: px(100.0), display: Display.Flex })
+        d.add(row, image(400.0, 200.0))
+        // A row of its own height is as high as the picture.
+        let centred = d.add(0, SceneNode {
+            position: Position.Absolute, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0, display: Display.Flex,
+            align_items: AlignItems.Center, justify_content: JustifyContent.Center,
+        })
+        d.add(centred, SceneNode { width: px(200.0), ..image(400.0, 200.0) })
+        // A column stretches the width, and the height follows.
+        let column = d.add(0, SceneNode {
+            position: Position.Absolute, left: 0.0, top: 0.0, width: px(300.0), display: Display.Flex, flex_direction: FlexDirection.Column,
+        })
+        d.add(column, image(400.0, 200.0))
+        // Insets on all sides place a picture but don't stretch it.
+        d.add(0, SceneNode { position: Position.Absolute, left: 10.0, top: 20.0, right: 0.0, bottom: 0.0, ..image(400.0, 200.0) })
+        d.add(0, SceneNode { position: Position.Absolute, right: 10.0, bottom: 20.0, height: pct(10.0), ..image(400.0, 200.0) })
+        let b = boxes(d)?
+        assert is_at(b[0], 0.0, 0.0, 200.0, 100.0)
+        assert is_at(b[1], 400.0, 200.0, 200.0, 100.0)
+        assert is_at(b[2], 0.0, 0.0, 300.0, 150.0)
+        assert is_at(b[3], 10.0, 20.0, 400.0, 200.0)
+        assert is_at(b[4], 890.0, 430.0, 100.0, 50.0)
+    }
+}
+
+test "inline media stands on the baseline" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let d = canvas(1000, 500)
+        let p = d.add(0, SceneNode { font_size: 20.0, line_height: -1.0 })
+        d.text(p, "a ")
+        d.add(p, image(40.0, 60.0))
+        let baseline: f32 = -1.0
+        let bottom: f32 = -2.0
+        for cmd in layout_sir(encode_sir(d), fonts)?.cmds {
+            match cmd {
+                DrawCmd.TextRun { y_baseline, .. } => { baseline = y_baseline },
+                DrawCmd.DrawImage { y, h, .. } => { bottom = y + h },
+                _ => {},
+            }
+        }
+        assert baseline == 60.0 && bottom == 60.0
+    }
+}
+
+test "padding, border, radius and opacity of an image" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let d = canvas(500, 500)
+        d.add(0, SceneNode {
+            position: Position.Absolute, left: 10.0, top: 10.0, width: px(100.0), height: px(50.0), opacity: 0.5, object_fit: 2,
+            border_radius: 12.0, src: "/a.png", kind: NodeKind.Image,
+        })
+        d.add(0, SceneNode {
+            position: Position.Absolute, left: 0.0, top: 0.0, width: px(100.0), height: px(50.0), opacity: 0.5, border_width: 2.0,
+            border_color: 0xFF, pad_left: 3.0, pad_right: 3.0, pad_top: 3.0, pad_bottom: 3.0, border_radius: 12.0, src: "/b.mp4", kind: NodeKind.Video,
+            time_sec: 1.5,
+        })
+        let cmds = layout_sir(encode_sir(d), fonts)?.cmds
+        assert cmds.len() == 5
+        // Alone, an image needs no layer to fade.
+        let .DrawImage { x, y, w, h, radius, object_fit, opacity, .. } = cmds[0] else { fail LayoutError.BadFont }
+        assert x == 10.0 && y == 10.0 && w == 100.0 && h == 50.0 && radius == 12.0 && object_fit == 2 && opacity == 0.5
+        let .PushLayer { opacity: group, has_transform, .. } = cmds[1] else { fail LayoutError.BadFont }
+        assert group == 0.5 && !has_transform && cmds[2] is .StrokeRect { .. }
+        let .DrawVideo { x: vx, y: vy, w: vw, h: vh, radius: inner, opacity: own, time_sec, .. } = cmds[3] else { fail LayoutError.BadFont }
+        assert vx == 5.0 && vy == 5.0 && vw == 100.0 && vh == 50.0 && inner == 7.0 && own == 1.0 && time_sec == 1.5
+        assert cmds[4] is .PopLayer
+    }
+}
+
+/// Builds a `DLR1` list field by field.
+priv struct Dlr { b: std.bytes.Bytes }
+priv fn Dlr.new(count: u32) -> Dlr {
+    let b = std.bytes.Bytes.new()
+    b.push_str("DLR1")
+    b.push_u16_le(1)
+    b.push_u16_le(0)
+    b.push_u32_le(24)
+    b.push_u32_le(24)
+    b.push_u32_le(count)
+    Dlr { b }
+}
+priv fn Dlr.bytes(mut d: Dlr, values: [u8]) { d.b.push_bytes(values) }
+priv fn Dlr.floats(mut d: Dlr, values: [f32]) { for v in values { d.b.push_u32_le(std.f32.to_bits(v)) } }
+priv fn Dlr.ints(mut d: Dlr, values: [u32]) { for v in values { d.b.push_u32_le(v) } }
+
+/// One of each command, placed by hand: `s` is the scale, `x` and `y` the offset.
+priv fn drawing(clip: [f32; 5], s: f32, x: f32, y: f32) -> Vec<u8> {
+    let d = Dlr.new(12)
+    d.bytes([12])
+    d.floats(clip)
+    d.bytes([1])
+    d.floats([0.5])
+    d.bytes([1])
+    d.floats([1.0 * s + x, 2.0 * s + y, 0.5, 0.25, 0.125, 2.0, 3.0 * s, 4.0 * s])
+    d.bytes([4])
+    d.floats([1.0 * s + x, 2.0 * s + y, 3.0 * s, 4.0 * s, 5.0 * s])
+    d.ints([0x01020304])
+    d.bytes([5])
+    d.floats([1.0 * s + x, 2.0 * s + y, 3.0 * s, 4.0 * s, 5.0 * s, 90.0])
+    d.bytes([1])
+    d.floats([0.5])
+    d.ints([7])
+    d.bytes([6])
+    d.floats([1.0 * s + x, 2.0 * s + y, 3.0 * s, 4.0 * s, 5.0 * s, 6.0 * s])
+    d.ints([8])
+    d.bytes([8])
+    d.floats([1.0 * s + x, 2.0 * s + y, 3.0 * s, 4.0 * s, 5.0 * s])
+    d.bytes([1])
+    d.floats([1.0 * s + x, 2.0 * s + y, 3.0 * s, 4.0 * s + x, 5.0 * s + y, 6.0 * s])
+    d.bytes([1])
+    d.floats([0.75])
+    d.ints([9])
+    d.bytes([9])
+    d.floats([1.0 * s + x, 2.0 * s + y, 3.0 * s, 4.0 * s, 10.0, 20.0])
+    d.bytes([1])
+    d.ints([10])
+    d.floats([1.0 * s, 2.0 * s, 3.0 * s])
+    d.ints([11])
+    d.bytes([10])
+    d.floats([1.0 * s + x, 2.0 * s + y, 3.0 * s, 4.0 * s, 10.0, 20.0])
+    d.bytes([0, 2])
+    d.floats([5.0 * s])
+    d.ints([12])
+    d.floats([1.0 * s, 2.0 * s, 3.0 * s])
+    d.ints([13])
+    d.bytes([2])
+    d.floats([1.0 * s, 2.0 * s])
+    d.bytes([11, 1, 2, 1, 1])
+    d.ints([14, 15])
+    d.floats([5.0 * s, 6.0 * s, 1.0 * s, 2.0 * s, 3.0 * s])
+    d.ints([16, 2])
+    d.floats([7.0 * s, 1.0 * s + x, 2.0 * s + y, 3.0 * s + x, 4.0 * s + y])
+    d.bytes([2, 13])
+    // An ordinary clip moves like everything else.
+    d.bytes([12])
+    d.floats([1.0 * s + x, 2.0 * s + y, 3.0 * s, 4.0 * s, 0.0])
+    std.bytes.Bytes.into_vec(move d.b)
+}
+
+test "drawings are placed in canvas pixels" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let d = canvas(500, 500)
+        let svg = SceneNode {
+            kind: NodeKind.Svg, position: Position.Absolute, left: 10.0, top: 20.0, width: px(200.0), height: px(100.0),
+            view_x: 5.0, view_y: 0.0, view_w: 25.0, view_h: 25.0, col_gap: 25.0, row_gap: 25.0,
+            dlr_bytes: drawing([5.0, 0.0, 25.0, 25.0, 0.0], 1.0, 0.0, 0.0),
+        }
+        d.add(0, svg.clone())
+        d.add(0, SceneNode { view_w: 0.0, view_h: 0.0, ..svg.clone() })
+        d.add(0, SceneNode { dlr_bytes: [1, 2, 3], ..svg.clone() })
+        let cmds = layout_sir(encode_sir(d), fonts)?.cmds
+        assert cmds.len() == 3
+        // 4 times larger, centred in the wider box; the clip covers all of it.
+        let .SvgEmbed { x, y, w, h, view_x, view_y, view_w, view_h, dlr_bytes } = cmds[0] else { fail LayoutError.BadFont }
+        assert x == 10.0 && y == 20.0 && w == 200.0 && h == 100.0
+        assert view_x == x && view_y == y && view_w == w && view_h == h
+        assert dlr_bytes == drawing([10.0, 20.0, 200.0, 100.0, 0.0], 4.0, 40.0, 20.0)
+        // Without a view box, units are pixels.
+        let .SvgEmbed { dlr_bytes: plain, .. } = cmds[1] else { fail LayoutError.BadFont }
+        assert plain == drawing([10.0, 20.0, 200.0, 100.0, 0.0], 1.0, 10.0, 20.0)
+        // Something else is passed on, with the part of its space that the box shows.
+        let .SvgEmbed { view_x: ux, view_y: uy, view_w: uw, view_h: uh, dlr_bytes: raw, .. } = cmds[2] else { fail LayoutError.BadFont }
+        assert ux == -7.5 && uy == 0.0 && uw == 50.0 && uh == 25.0 && raw.len() == 3
+    }
+}
+
+test "damaged drawings are not placed" {
+    let good = drawing([0.0, 0.0, 1.0, 1.0, 0.0], 1.0, 0.0, 0.0)
+    let map = ViewMap { scale: 2.0, x: 0.0, y: 0.0 }
+    let view = Viewport { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    assert place_drawing(good, map, view, 0.0).is_some()
+    for n in 0..good.len() { assert place_drawing(good.view_of()[0..n], map, view, 0.0).is_none() }
+    let long = good.clone()
+    long.push(0)
+    assert place_drawing(long, map, view, 0.0).is_none()
+    let unknown = good.clone()
+    unknown[20] = 7
+    assert place_drawing(unknown, map, view, 0.0).is_none()
+}
+
+test "custom faces measure, wrap and pick the closest weight" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let text = "Hello, Motion"
+        let light = fonts.measure(text, 100.0, 400)
+        let bold = fonts.measure(text, 100.0, 800)
+        assert fonts.measure_ex(text, 100.0, 3, 800, false) == bold
+        fonts.add_face(3, 400, false, std.sys.Fs.read("examples/public/fonts/Inter_800ExtraBold.ttf")?)?
+        fonts.add_face(3, 600, false, std.sys.Fs.read("examples/public/fonts/Inter_400Regular.ttf")?)?
+        assert fonts.measure_ex(text, 100.0, 3, 400, false) == bold && fonts.measure_ex(text, 100.0, 3, 900, true) == light
+        // As close to 400 as to 600: the heavier one.
+        assert fonts.measure_ex(text, 100.0, 3, 500, false) == light
+        assert fonts.wrap_ex("aa bb", 100.0, 3, 400, false, 10.0).len() == 2
+        assert fonts.baseline_ex(100.0, 42.0, 1.5, 3, 400, false) == fonts.baseline(100.0, 42.0, 1.5, 800)
+        // Replacing a face, and family 0 staying what it was.
+        fonts.add_face(3, 400, false, std.sys.Fs.read("examples/public/fonts/Inter_400Regular.ttf")?)?
+        assert fonts.measure_ex(text, 100.0, 3, 400, false) == light && fonts.measure(text, 100.0, 800) == bold
+        assert (try fonts.add_face(4, 400, false, b"nonsense")).err() == .Some(LayoutError.BadFont)
+    }
+}
+
+test "a variable font is measured at its weight" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let file = std.sys.Fs.read("assets/fonts/InterVariable.ttf")?
+        fonts.add_face(1, 400, false, file)?
+        fonts.add_face(1, 800, false, file)?
+        // The static files are cut from the same design at optical size 14, but kern a little differently.
+        for weight in [400u16, 800u16] {
+            let want = fonts.measure("minimum", 100.0, weight).to_f64()
+            assert near(fonts.measure_ex("minimum", 100.0, 1, weight, false).to_f64(), want, want * 0.005)
+        }
+    }
+}
+
+test "styled text is drawn with its family, plain text as before" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        fonts.add_face(2, 400, false, std.sys.Fs.read("examples/public/fonts/Inter_800ExtraBold.ttf")?)?
+        let d = canvas(800, 200)
+        let row = d.add(0, SceneNode { display: Display.Flex, font_size: 40.0 })
+        d.label(row, SceneNode { font_family: 2 }, "Styled")
+        d.label(row, SceneNode { font_style: 1 }, "Slanted")
+        d.label(row, SceneNode {}, "Plain")
+        let cmds = layout_sir(encode_sir(d), fonts)?.cmds
+        assert cmds.len() == 3
+        assert cmds[0] is .TextRunStyled { font_family: 2, font_style: 0, font_weight: 400, .. }
+        let .TextRunStyled { x: second, font_style, .. } = cmds[1] else { fail LayoutError.BadFont }
+        let .TextRun { x: third, .. } = cmds[2] else { fail LayoutError.BadFont }
+        assert font_style == 1 && near(second.to_f64(), fonts.measure("Styled", 40.0, 800).to_f64(), 0.02)
+        assert near((third - second).to_f64(), fonts.measure("Slanted", 40.0, 400).to_f64(), 0.02)
+    }
+}

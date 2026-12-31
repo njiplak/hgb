@@ -28,33 +28,40 @@ priv struct Part { from: u64, to: u64, color: u32 }
 @derive(Copy)
 priv struct Grid { x0: i64, y0: i64, k: u64, w: u64, h: u64 }
 
-/// A blurred silhouette, found again by a hash of all that went into it.
-priv struct GlowMask { key: u64, grid: Grid, data: Vec<u8> }
+/// A blurred silhouette, found again by a hash of all that went into it. Its coverage is in the slot of
+/// the same number in `VectorPainter.glow_data`.
+@derive(Copy)
+priv struct GlowMask { key: u64, grid: Grid }
 
 priv struct VectorPainter {
     geom: Geom,
     parts: Vec<Part>,
     mask: Vec<u8>,
-    /// Silhouette of a run of text at full resolution.
+    /// Silhouette of a run of text at full resolution, or a strip of it.
     text: Vec<u8>,
     glows: Vec<GlowMask>,
-    next_glow: u64,
+    glow_data: MaskCache,
     a: Vec<f32>,
     b: Vec<f32>,
+    /// Cells gathered from the strips of a very wide blur.
+    cells: Vec<f32>,
     sum: Vec<f32>,
     low: Vec<u32>,
     low4: Vec<f32>,
     stops: Vec<GradStop>,
 }
 
-priv const MAX_GLOWS: u64 = 64u64
+/// Slots for glows; `MAX_MASK_BYTES` is what bounds their memory.
+priv const MAX_GLOWS: u64 = 128u64
 priv const MAX_SIGMA: f32 = 300.0
+/// The same for box shadows, whose blur has always gone further.
+priv const MAX_BOX_SIGMA: f32 = 1000.0
 
 priv fn new_vector_painter() -> VectorPainter {
     VectorPainter {
         geom: new_geom(), parts: Vec.new<Part>(), mask: Vec.new<u8>(), text: Vec.new<u8>(),
-        glows: Vec.new<GlowMask>(), next_glow: 0u64,
-        a: Vec.new<f32>(), b: Vec.new<f32>(), sum: Vec.new<f32>(), low: Vec.new<u32>(), low4: Vec.new<f32>(),
+        glows: Vec.new<GlowMask>(), glow_data: new_mask_cache(),
+        a: Vec.new<f32>(), b: Vec.new<f32>(), cells: Vec.new<f32>(), sum: Vec.new<f32>(), low: Vec.new<u32>(), low4: Vec.new<f32>(),
         stops: Vec.new<GradStop>(),
     }
 }
@@ -85,7 +92,7 @@ priv fn end_part(mut v: VectorPainter, from: u64, color: u32) {
 /// Paints the shape's shadow, then its parts.
 priv fn paint_shape(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, glow: Glow) {
     if v.parts.len() == 0u64 { return }
-    if glow.shows() { shape_glow(mut v, mut dst, k, glow) }
+    if glow.shows() { shape_glow(mut v, mut dst, k, glow, MAX_SIGMA, .None) }
     for i in 0u64..v.parts.len() {
         let p = v.parts[i]
         paint_part(mut v, mut dst, k, p)
@@ -102,13 +109,22 @@ priv fn paint_part(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, p: Part)
     let w = x1 - x0
     let src = premul(p.color)
     let stride = dst.width.to_u64()
-    cover_build(mut v.geom, p.from, p.to, 1.0, 0.0 - x0.to_f32(), 0.0 - y0.to_f32(), w, y1 - y0)
     if v.mask.len() < w { v.mask = Vec.filled<u8>(w, 0u8) }
-    for y in y0..y1 {
-        let (a, b) = cover_row(mut v.geom, y - y0, mut v.mask)
-        if b > a { blend_mask(mut dst.pixels, (y * stride + x0 + a) * 4u64, src, v.mask[a..b]) }
+    let rows = cover_rows(w)
+    let top = y0
+    while top < y1 {
+        let end = std.num.min(top + rows, y1)
+        cover_build(mut v.geom, p.from, p.to, 1.0, 0.0 - x0.to_f32(), 0.0 - top.to_f32(), w, end - top)
+        for y in top..end {
+            let (a, b) = cover_row(mut v.geom, y - top, mut v.mask)
+            if b > a { blend_mask(mut dst.pixels, (y * stride + x0 + a) * 4u64, src, v.mask[a..b]) }
+        }
+        top = end
     }
 }
+
+/// Rows of `w` pixels that `cover_build` gets at a time.
+priv fn cover_rows(w: u64) -> u64 { std.num.max(MAX_CELLS / (w + 3u64), 1u64) }
 
 /// Start and clockwise sweep in radians. Anything but a full turn or more wraps into 0..360, as
 /// canvas arcs do.
@@ -357,13 +373,12 @@ priv fn box_pass(src: [f32], mut dst: [f32], mut sum: Vec<f32>, n: u64, h: u64, 
 }
 
 priv fn grow_blur(mut v: VectorPainter, n: u64) {
-    if v.a.len() < n { v.a = Vec.filled<f32>(n, 0.0) }
-    if v.b.len() < n { v.b = Vec.filled<f32>(n, 0.0) }
+    grow_floats(mut v.a, n)
+    grow_floats(mut v.b, n)
 }
 
 /// The cells a blur needs to show inside `k` what `(x0, y0)..(x1, y1)` casts at the glow's offset.
-priv fn glow_grid(x0: f32, y0: f32, x1: f32, y1: f32, k: PixelClip, g: Glow, f: BlurFit) -> Option<Grid> {
-    let reach = glow_reach(g.blur * 0.5)
+priv fn glow_grid(x0: f32, y0: f32, x1: f32, y1: f32, k: PixelClip, g: Glow, f: BlurFit, reach: f32) -> Option<Grid> {
     let ax = std.f32.max(x0, k.x0.to_f32() - g.dx - reach)
     let ay = std.f32.max(y0, k.y0.to_f32() - g.dy - reach)
     let bx = std.f32.min(x1, k.x1.to_f32() - g.dx + reach)
@@ -392,107 +407,143 @@ priv fn mix_grid(h: u64, g: Grid, blur: f32) -> u64 {
 }
 
 priv fn find_glow(v: VectorPainter, key: u64) -> Option<u64> {
-    for i in 0u64..v.glows.len() { if v.glows[i].key == key { return .Some(i) } }
+    for i in 0u64..v.glows.len() { if v.glows[i].key == key && v.glow_data.data[i].len() > 0u64 { return .Some(i) } }
     .None
 }
 
-/// Blurs the cells in `v.a` and files them under `key`.
-priv fn finish_glow(mut v: VectorPainter, key: u64, g: Grid, f: BlurFit) -> u64 {
-    gauss(mut v.a, mut v.b, mut v.sum, g.w, g.h, 1u64, f)
-    let n = g.w * g.h
-    let slot = v.glows.len()
-    if slot < MAX_GLOWS {
-        v.glows.push(GlowMask { key, grid: g, data: Vec.with_capacity<u8>(n) })
-    } else {
-        slot = v.next_glow
-        v.next_glow = (slot + 1u64) % MAX_GLOWS
-        let data = std.mem.take(mut v.glows[slot].data)
-        data.clear()
-        v.glows[slot] = GlowMask { key, grid: g, data: move data }
-    }
-    for i in 0u64..n { v.glows[slot].data.push(cov8(v.a[i]).to_u8()) }
+/// A slot for a glow's coverage, to be filled band by band.
+priv fn claim_glow(mut v: VectorPainter, key: u64, g: Grid) -> u64 {
+    let slot = claim_mask(mut v.glow_data, g.w * g.h, MAX_GLOWS)
+    let m = GlowMask { key, grid: g }
+    if slot == v.glows.len() { v.glows.push(m) } else { v.glows[slot] = m }
     slot
 }
 
-/// The shadow of the current shape, all parts together. It is as strong as its own colour, however
-/// see-through the shape is: in `DLR1` that alpha is already part of the colour.
-priv fn shape_glow(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, glow: Glow) {
-    let f = blur_fit(std.f32.min(glow.blur * 0.5, MAX_SIGMA))
+/// Clears `v.a` for the cells of a band with `n` floats in a row.
+priv fn open_band(mut v: VectorPainter, n: u64, b: Band) {
+    grow_blur(mut v, n * (b.to - b.from))
+    std.slice.fill<f32>(mut v.a[0..n * (b.to - b.from)], 0.0)
+}
+
+/// Blurs the cells in `v.a` and appends the band to a glow.
+priv fn close_band(mut v: VectorPainter, slot: u64, g: Grid, f: BlurFit, b: Band) {
+    gauss(mut v.a, mut v.b, mut v.sum, g.w, b.to - b.from, 1u64, f)
+    for i in (b.c0 - b.from) * g.w..(b.c1 - b.from) * g.w { v.glow_data.data[slot].push(cov8(v.a[i]).to_u8()) }
+}
+
+/// The shadow of the current shape, all parts together, but for what `hole` covers. It is as strong as
+/// its own colour, however see-through the shape is: in `DLR1` that alpha is already part of the colour.
+priv fn shape_glow(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, glow: Glow, most: f32, hole: Option<RRect>) {
+    let sigma = std.f32.min(glow.blur * 0.5, most)
+    let f = blur_fit(sigma)
     let (x0, y0, x1, y1) = edge_box(v.geom.edges, 0u64, v.geom.edges.len())
-    let .Some(g) = glow_grid(x0, y0, x1, y1, k, glow, f) else { return }
-    let key = mix_grid(1u64, g, glow.blur)
+    let .Some(g) = glow_grid(x0, y0, x1, y1, k, glow, f, std.f32.max(sigma, 0.0) * 3.0 + 4.0) else { return }
+    let key = mix2(mix_grid(1u64, g, glow.blur), most, 0.0)
     for p in v.parts { key = mix(mix(key, p.from), p.to) }
     for e in v.geom.edges { key = mix2(mix2(key, e.x0, e.y0), e.x1, e.y1) }
-    if find_glow(v, key) is .Some(slot) { draw_glow(mut v, slot, mut dst, k, glow); return }
-    let n = g.w * g.h
-    grow_blur(mut v, n)
-    std.slice.fill<f32>(mut v.a[0..n], 0.0)
+    if find_glow(v, key) is .Some(slot) { draw_glow(mut v, slot, mut dst, k, glow, hole); return }
+    let slot = claim_glow(mut v, key, g)
     if v.mask.len() < g.w { v.mask = Vec.filled<u8>(g.w, 0u8) }
     let s = 1.0 / g.k.to_f32()
-    for i in 0u64..v.parts.len() {
-        let p = v.parts[i]
-        let alpha = 1.0f32 / 255.0
-        cover_build(mut v.geom, p.from, p.to, s, 0.0 - g.x0.to_f32() * s, 0.0 - g.y0.to_f32() * s, g.w, g.h)
-        for y in 0u64..g.h {
-            let (a, b) = cover_row(mut v.geom, y, mut v.mask)
-            for x in a..b {
-                let c = v.mask[x].to_f32() * alpha
-                let at = y * g.w + x
-                v.a[at] = c + v.a[at] * (1.0 - c)
+    let at_row = 0u64
+    while at_row < g.h {
+        let band = next_band(at_row, g.w, g.h, f.pad)
+        open_band(mut v, g.w, band)
+        for i in 0u64..v.parts.len() {
+            let p = v.parts[i]
+            let alpha = 1.0f32 / 255.0
+            cover_build(mut v.geom, p.from, p.to, s, 0.0 - g.x0.to_f32() * s, 0.0 - g.y0.to_f32() * s - band.from.to_f32(), g.w, band.to - band.from)
+            for y in 0u64..band.to - band.from {
+                let (a, b) = cover_row(mut v.geom, y, mut v.mask)
+                for x in a..b {
+                    let c = v.mask[x].to_f32() * alpha
+                    let at = y * g.w + x
+                    v.a[at] = c + v.a[at] * (1.0 - c)
+                }
             }
         }
+        close_band(mut v, slot, g, f, band)
+        at_row = band.c1
     }
-    let slot = finish_glow(mut v, key, g, f)
-    draw_glow(mut v, slot, mut dst, k, glow)
+    draw_glow(mut v, slot, mut dst, k, glow, hole)
+}
+
+/// A box shadow too wide for a mask at full resolution.
+priv fn wide_shadow(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, q: RRect, blur: f32, color: u32, hole: RRect) {
+    begin_shape(mut v)
+    let quarter = std.f32.PI * 0.5
+    let turn = 0.0f32
+    for (x, y) in [(q.x1 - q.r, q.y1 - q.r), (q.x0 + q.r, q.y1 - q.r), (q.x0 + q.r, q.y0 + q.r), (q.x1 - q.r, q.y0 + q.r)] {
+        if q.r > 0.0 { arc_points(mut v.geom.run, x, y, q.r, q.r, turn, quarter) } else { add_point(mut v.geom.run, x, y) }
+        turn = turn + quarter
+    }
+    fill_run(v.geom.run, mut v.geom.edges)
+    end_part(mut v, 0u64, color)
+    shape_glow(mut v, mut dst, k, Glow { blur, dx: 0.0, dy: 0.0, color }, MAX_BOX_SIGMA, .Some(hole))
 }
 
 priv fn text_glow(mut v: VectorPainter, mut atlas: FontAtlas, mut dst: Canvas, k: PixelClip, t: TextSpec, stroked: bool, glow: Glow, text: str) {
     let f = blur_fit(std.f32.min(glow.blur * 0.5, MAX_SIGMA))
     let (x0, y0, x1, y1) = text_box(mut atlas, t.x, t.y, t.size, t.spacing, t.face, if stroked { t.stroke_width } else { 0.0f32 }, text)
-    let .Some(g) = glow_grid(x0, y0, x1, y1, k, glow, f) else { return }
+    let .Some(g) = glow_grid(x0, y0, x1, y1, k, glow, f, glow_reach(glow.blur * 0.5)) else { return }
     let key = mix_grid(2u64, g, glow.blur)
     key = mix2(mix2(key, t.x, t.y), t.size, t.spacing)
     key = mix2(mix(key, t.face), if stroked { t.stroke_width } else { 0.0f32 }, 0.0)
     key = mix(key, if visible(t.fill) { 1u64 } else { 0u64 })
     for ch in text.chars() { let code: u32 = ch; key = mix(key, code.to_u64()) }
-    if find_glow(v, key) is .Some(slot) { draw_glow(mut v, slot, mut dst, k, glow); return }
-    // The letters keep clear of the padding, so that is left out of the silhouette.
-    let iw = g.w - 2u64 * f.pad
-    let ih = g.h - 2u64 * f.pad
-    let pw = iw * g.k
-    let ph = ih * g.k
-    let px = g.x0 + (f.pad * g.k).to_i64()
-    let py = g.y0 + (f.pad * g.k).to_i64()
-    clear_silhouette(mut v.text, pw * ph)
-    if visible(t.fill) {
-        place_run(mut atlas, t.x, t.y, t.size, t.spacing, t.face, 0.0, false, text)
-        add_silhouette(mut v.text, atlas, px, py, pw, ph)
+    if find_glow(v, key) is .Some(slot) { draw_glow(mut v, slot, mut dst, k, glow, .None); return }
+    let slot = claim_glow(mut v, key, g)
+    let row = 0u64
+    while row < g.h {
+        let band = next_band(row, g.w, g.h, f.pad)
+        open_band(mut v, g.w, band)
+        text_cells(mut v, mut atlas, t, stroked, text, g, f, band)
+        close_band(mut v, slot, g, f, band)
+        row = band.c1
     }
-    if stroked {
-        place_run(mut atlas, t.x, t.y, t.size, t.spacing, t.face, t.stroke_width, false, text)
-        add_silhouette(mut v.text, atlas, px, py, pw, ph)
-    }
-    let n = g.w * g.h
-    grow_blur(mut v, n)
-    std.slice.fill<f32>(mut v.a[0..n], 0.0)
-    let unit = 1.0 / (255.0 * (g.k * g.k).to_f32())
-    for y in 0u64..ph {
-        let row = (y / g.k + f.pad) * g.w + f.pad
-        for x in 0u64..iw {
-            let sum = 0u32
-            for i in 0u64..g.k { sum = sum + v.text[y * pw + x * g.k + i].to_u32() }
-            if sum != 0u32 { v.a[row + x] = v.a[row + x] + sum.to_f32() * unit }
-        }
-    }
-    let slot = finish_glow(mut v, key, g, f)
-    draw_glow(mut v, slot, mut dst, k, glow)
+    draw_glow(mut v, slot, mut dst, k, glow, .None)
 }
 
-/// Blends a glow at its offset, interpolating between cells.
+/// Adds the silhouette of a run of text to the cells of a band, a strip at a time.
+priv fn text_cells(mut v: VectorPainter, mut atlas: FontAtlas, t: TextSpec, stroked: bool, text: str, g: Grid, f: BlurFit, band: Band) {
+    // The letters keep clear of the padding, so that is left out of the silhouette.
+    let iw = g.w - 2u64 * f.pad
+    let pw = iw * g.k
+    let px = g.x0 + (f.pad * g.k).to_i64()
+    let unit = 1.0 / (255.0 * (g.k * g.k).to_f32())
+    let rows = std.num.max(MAX_SILHOUETTE / (pw * g.k), 1u64)
+    let from = std.num.max(band.from, f.pad)
+    let to = std.num.min(band.to, g.h - f.pad)
+    while from < to {
+        let end = std.num.min(from + rows, to)
+        let ph = (end - from) * g.k
+        let py = g.y0 + (from * g.k).to_i64()
+        clear_silhouette(mut v.text, pw * ph)
+        if visible(t.fill) {
+            place_run(mut atlas, t.x, t.y, t.size, t.spacing, t.face, 0.0, false, text)
+            add_silhouette(mut v.text, atlas, px, py, pw, ph)
+        }
+        if stroked {
+            place_run(mut atlas, t.x, t.y, t.size, t.spacing, t.face, t.stroke_width, false, text)
+            add_silhouette(mut v.text, atlas, px, py, pw, ph)
+        }
+        for y in 0u64..ph {
+            let row = (y / g.k + from - band.from) * g.w + f.pad
+            for x in 0u64..iw {
+                let sum = 0u32
+                for i in 0u64..g.k { sum = sum + v.text[y * pw + x * g.k + i].to_u32() }
+                if sum != 0u32 { v.a[row + x] = v.a[row + x] + sum.to_f32() * unit }
+            }
+        }
+        from = end
+    }
+}
+
+/// Blends a glow at its offset, interpolating between cells, except inside `hole`.
 @overflow(wrap)
-priv fn draw_glow(mut v: VectorPainter, slot: u64, mut dst: Canvas, k: PixelClip, glow: Glow) {
+priv fn draw_glow(mut v: VectorPainter, slot: u64, mut dst: Canvas, k: PixelClip, glow: Glow, hole: Option<RRect>) {
     let g = v.glows[slot].grid
-    let data: [u8] = v.glows[slot].data
+    let data: [u8] = v.glow_data.data[slot]
     let src = premul(glow.color)
     let left = g.x0.to_f32() + glow.dx
     let top = g.y0.to_f32() + glow.dy
@@ -529,51 +580,88 @@ priv fn draw_glow(mut v: VectorPainter, slot: u64, mut dst: Canvas, k: PixelClip
             v.mask[i] = ((v.low[at] * (256u32 - f) + v.low[at + 1u64] * f + 32768u32) >> 16u32).to_u8()
             pos = pos + step
         }
+        if hole is .Some(q) { cut_hole(mut v.mask, q, y, xa, xb) }
         blend_mask(mut dst.pixels, (y * stride + xa) * 4u64, src, v.mask[0..n])
     }
 }
 
-/// Blurs surface `s`, whose corner is at `(bx, by)` of the target, and blends it.
-@overflow(wrap)
-priv fn blur_surface(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, s: Canvas, bx: f32, by: f32, sigma: f32) {
+/// Takes `q` out of the coverage of pixels `xa..xb` of row `y`.
+priv fn cut_hole(mut mask: [u8], q: RRect, y: u64, xa: u64, xb: u64) {
+    if !(q.x1 > q.x0) || overlap(y, q.y0, q.y1) <= 0.0 { return }
+    let (a, b) = flat_span_in(q, y, xb, xa, xb)
+    if overlap(y, q.y0, q.y1) >= 1.0 { std.slice.fill<u8>(mut mask[a - xa..b - xa], 0u8) } else { b = a }
+    for x in xa..a { carve(mut mask, x - xa, rrect_cov(q, x, y)) }
+    for x in b..xb { carve(mut mask, x - xa, rrect_cov(q, x, y)) }
+}
+
+/// The cells under `b`, and as many around them as a blur reaches.
+priv fn blur_grid(b: Bounds, f: BlurFit) -> Grid {
+    let s = f.k.to_f32()
+    let cx = std.f32.floor(b.x0 / s)
+    let cy = std.f32.floor(b.y0 / s)
+    Grid {
+        x0: (cx.to_i64() - f.pad.to_i64()) * f.k.to_i64(), y0: (cy.to_i64() - f.pad.to_i64()) * f.k.to_i64(), k: f.k,
+        w: (std.f32.ceil(b.x1 / s) - cx).to_u64() + 2u64 * f.pad, h: (std.f32.ceil(b.y1 / s) - cy).to_u64() + 2u64 * f.pad,
+    }
+}
+
+/// Blurs surface `s`, which covers `b` of the target, and blends it.
+priv fn blur_surface(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, s: Canvas, b: Bounds, sigma: f32) {
     let f = blur_fit(sigma)
-    let cell = f.k.to_f32()
-    let cx = std.f32.floor(bx / cell)
-    let cy = std.f32.floor(by / cell)
+    let g = blur_grid(b, f)
+    let row = 0u64
+    while row < g.h {
+        let band = next_band(row, g.w * 4u64, g.h, f.pad)
+        row = band.c1
+        let top = g.y0 + (band.c0 * g.k).to_i64()
+        let end = g.y0 + (band.c1 * g.k).to_i64()
+        if end <= k.y0.to_i64() || top >= k.y1.to_i64() { continue }
+        open_band(mut v, g.w * 4u64, band)
+        add_cells_of(mut v.a, g, band, s, b)
+        blur_band(mut v, mut dst, k, g, f, band)
+    }
+}
+
+/// Averages the pixels of `s`, which covers `b` of the target, into the cells of a band.
+@overflow(wrap)
+priv fn add_cells_of(mut cells: [f32], g: Grid, band: Band, s: Canvas, b: Bounds) {
     let sw = s.width.to_u64()
-    let sh = s.height.to_u64()
-    let w = (std.f32.ceil((bx + sw.to_f32()) / cell) - cx).to_u64() + 2u64 * f.pad
-    let h = (std.f32.ceil((by + sh.to_f32()) / cell) - cy).to_u64() + 2u64 * f.pad
     // Where the surface starts, counted from the corner of the cells.
-    let sx = (bx - cx * cell).to_u64() + f.pad * f.k
-    let sy = (by - cy * cell).to_u64() + f.pad * f.k
-    let n = w * h * 4u64
-    grow_blur(mut v, n)
-    std.slice.fill<f32>(mut v.a[0..n], 0.0)
-    let unit = std.simd.f32x4.splat(1.0 / (f.k * f.k).to_f32())
+    let sx = (b.x0.to_i64() - g.x0).to_u64()
+    let sy = (b.y0.to_i64() - g.y0).to_u64()
+    let unit = std.simd.f32x4.splat(1.0 / (g.k * g.k).to_f32())
     let shifts = std.simd.u32x4.from_array([0u32, 8u32, 16u32, 24u32])
     let low8 = std.simd.u32x4.splat(255u32)
-    for y in 0u64..sh {
-        let row = (y + sy) / f.k * w
+    let ya = std.num.max(band.from * g.k, sy) - sy
+    let yb = std.num.min(std.num.max(band.to * g.k, sy) - sy, s.height.to_u64())
+    for y in ya..yb {
+        let row = ((y + sy) / g.k - band.from) * g.w
         for x in 0u64..sw {
             let p = std.bytes.load_u32_le(s.pixels, (y * sw + x) * 4u64)
             if p == 0u32 { continue }
-            let at = (row + (x + sx) / f.k) * 4u64
+            let at = (row + (x + sx) / g.k) * 4u64
             let c = std.simd.u32x4.to_f32((std.simd.u32x4.splat(p) >> shifts) & low8)
-            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(v.a, at) + c * unit, mut v.a, at)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(cells, at) + c * unit, mut cells, at)
         }
     }
-    gauss(mut v.a, mut v.b, mut v.sum, w, h, 4u64, f)
+}
 
-    let left = (cx - f.pad.to_f32()) * cell
-    let top = (cy - f.pad.to_f32()) * cell
+/// Blurs the premultiplied cells of a band in `v.a` and blends the pixels of its own rows.
+@overflow(wrap)
+priv fn blur_band(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, g: Grid, f: BlurFit, band: Band) {
+    let w = g.w
+    let cell = g.k.to_f32()
+    gauss(mut v.a, mut v.b, mut v.sum, w, band.to - band.from, 4u64, f)
+    let left = g.x0.to_f32()
+    let top = g.y0.to_f32()
     let xa = clip_in(left, k.x0, k.x1)
-    let xb = clip_in(left + (w * f.k).to_f32(), k.x0, k.x1)
+    let xb = clip_in(left + (w * g.k).to_f32(), k.x0, k.x1)
     if v.low4.len() < (w + 3u64) * 4u64 { v.low4 = Vec.filled<f32>((w + 3u64) * 4u64, 0.0) }
     let zero = std.simd.f32x4.splat(0.0)
     let half = std.simd.f32x4.splat(0.5)
+    let shifts = std.simd.u32x4.from_array([0u32, 8u32, 16u32, 24u32])
     let stride = dst.width.to_u64()
-    for y in clip_in(top, k.y0, k.y1)..clip_in(top + (h * f.k).to_f32(), k.y0, k.y1) {
+    for y in clip_in(top + (band.c0 * g.k).to_f32(), k.y0, k.y1)..clip_in(top + (band.c1 * g.k).to_f32(), k.y0, k.y1) {
         let fy = (y.to_f32() + 0.5 - top) / cell + 0.5
         let iy = fy.to_u64()
         let wy = std.simd.f32x4.splat(fy - iy.to_f32())
@@ -581,8 +669,8 @@ priv fn blur_surface(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, s: Can
         std.simd.f32x4.store_slice(zero, mut v.low4, (w + 1u64) * 4u64)
         std.simd.f32x4.store_slice(zero, mut v.low4, (w + 2u64) * 4u64)
         for i in 0u64..w {
-            let a = if iy >= 1u64 && iy <= h { std.simd.f32x4.load_slice(v.a, ((iy - 1u64) * w + i) * 4u64) } else { zero }
-            let b = if iy < h { std.simd.f32x4.load_slice(v.a, (iy * w + i) * 4u64) } else { zero }
+            let a = if iy >= 1u64 && iy <= g.h { std.simd.f32x4.load_slice(v.a, ((iy - 1u64 - band.from) * w + i) * 4u64) } else { zero }
+            let b = if iy < g.h { std.simd.f32x4.load_slice(v.a, ((iy - band.from) * w + i) * 4u64) } else { zero }
             std.simd.f32x4.store_slice(a + (b - a) * wy, mut v.low4, (i + 1u64) * 4u64)
         }
         for x in xa..xb {
@@ -649,13 +737,19 @@ priv fn fill_radial(mut r: Rasterizer, mut c: Canvas, k: PixelClip, q: RRect, el
         let _ = arc_run(mut r.vec, ArcSpec { cx: (q.x0 + q.x1) * 0.5, cy: (q.y0 + q.y1) * 0.5, rx: (q.x1 - q.x0) * 0.5, ry: (q.y1 - q.y0) * 0.5, start: 0.0, end: 360.0, closed: false })
         fill_run(r.vec.geom.run, mut r.vec.geom.edges)
         let n = r.vec.geom.edges.len()
-        cover_build(mut r.vec.geom, 0u64, n, 1.0, 0.0 - xa.to_f32(), 0.0 - ya.to_f32(), xb - xa, yb - ya)
         if r.vec.mask.len() < xb - xa { r.vec.mask = Vec.filled<u8>(xb - xa, 0u8) }
-        for y in ya..yb {
-            let (a, b) = cover_row(mut r.vec.geom, y - ya, mut r.vec.mask)
-            if b <= a { continue }
-            radial_row(r.segs, g, concentric, xa + a, y, b - a, mut r.row, 0u64)
-            blend_pixels_mask(mut c.pixels, (y * width + xa + a) * 4u64, r.row, r.vec.mask[a..b])
+        let rows = cover_rows(xb - xa)
+        let top = ya
+        while top < yb {
+            let end = std.num.min(top + rows, yb)
+            cover_build(mut r.vec.geom, 0u64, n, 1.0, 0.0 - xa.to_f32(), 0.0 - top.to_f32(), xb - xa, end - top)
+            for y in top..end {
+                let (a, b) = cover_row(mut r.vec.geom, y - top, mut r.vec.mask)
+                if b <= a { continue }
+                radial_row(r.segs, g, concentric, xa + a, y, b - a, mut r.row, 0u64)
+                blend_pixels_mask(mut c.pixels, (y * width + xa + a) * 4u64, r.row, r.vec.mask[a..b])
+            }
+            top = end
         }
         return
     }

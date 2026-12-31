@@ -1,0 +1,64 @@
+namespace hgb
+
+/// What a TTF or OTF file says about itself.
+priv struct FontInfo {
+    /// Lower case; only for telling which files belong together.
+    family: str,
+    italic: bool,
+    /// One for a static font, every hundred for a variable one.
+    weights: Vec<u16>,
+}
+
+/// Big-endian numbers; 0 past the end, so a damaged file gives nonsense instead of a trap. The bridge
+/// and the rasterizer refuse it later.
+priv fn be16(b: [u8], at: u64) -> u64 { if at + 2 > b.len() { 0 } else { b[at].to_u64() * 256 + b[at + 1].to_u64() } }
+priv fn be32(b: [u8], at: u64) -> u64 { be16(b, at) * 65536 + be16(b, at + 2) }
+
+/// Offset of a table, or 0.
+priv fn font_table(b: [u8], tag: u64) -> u64 {
+    for i in 0..be16(b, 4) {
+        if be32(b, 12 + i * 16) == tag { return be32(b, 12 + i * 16 + 8) }
+    }
+    0
+}
+
+priv const OS_2: u64 = 0x4f532f32
+priv const NAME: u64 = 0x6e616d65
+priv const FVAR: u64 = 0x66766172
+priv const WGHT: u64 = 0x77676874
+
+fn font_info(b: [u8]) -> FontInfo {
+    let os2 = font_table(b, OS_2)
+    let weight = if os2 == 0 { 400 } else { std.num.clamp(be16(b, os2 + 4), 1, 1000) }
+    let weights: Vec<u16> = []
+    let fvar = font_table(b, FVAR)
+    if fvar != 0 {
+        for i in 0..be16(b, fvar + 8) {
+            let axis = fvar + be16(b, fvar + 4) + i * be16(b, fvar + 10)
+            if be32(b, axis) != WGHT { continue }
+            // Whole parts of 16.16 numbers.
+            let (lo, hi) = (be16(b, axis + 4), be16(b, axis + 12))
+            for w in 1u64..10u64 { if w * 100 >= lo && w * 100 <= hi { weights.push((w * 100).to_u16()) } }
+        }
+    }
+    if weights.is_empty() { weights.push(weight.to_u16()) }
+    FontInfo { family: family_name(b), italic: os2 != 0 && be16(b, os2 + 62) & 1 == 1, weights }
+}
+
+/// The typographic family (name 16), else the plain one (name 1), without the zeros of UTF-16.
+priv fn family_name(b: [u8]) -> str {
+    let table = font_table(b, NAME)
+    if table == 0 { return "" }
+    for id in [16u64, 1u64] {
+        for i in 0..be16(b, table + 2) {
+            let record = table + 6 + i * 12
+            if be16(b, record + 6) != id { continue }
+            let from = table + be16(b, table + 4) + be16(b, record + 10)
+            let end = from + be16(b, record + 8)
+            if end > b.len() { continue }
+            let letters: Vec<u8> = [c for c in b[from..end] if c != 0]
+            return std.text.ascii_lower_str(std.text.from_utf8_lossy(letters))
+        }
+    }
+    ""
+}

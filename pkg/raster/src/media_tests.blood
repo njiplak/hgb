@@ -1,0 +1,197 @@
+namespace raster
+
+@derive(Copy)
+priv struct Place { x: f32 = 0.0, y: f32 = 0.0, w: f32, h: f32, radius: f32 = 0.0, fit: u8 = 0u8, opacity: f32 = 1.0 }
+
+priv fn picture(p: Place, path: str) -> DrawCmd {
+    .DrawImage { x: p.x, y: p.y, w: p.w, h: p.h, radius: p.radius, object_fit: p.fit, opacity: p.opacity, path: path.clone() }
+}
+
+priv fn film(p: Place, time_sec: f64, path: str) -> DrawCmd {
+    .DrawVideo { x: p.x, y: p.y, w: p.w, h: p.h, radius: p.radius, object_fit: p.fit, opacity: p.opacity, time_sec, path: path.clone() }
+}
+
+/// `w` x `h` pixels: red left and blue right in the upper half, white left and green right below.
+priv fn quarters(w: u32, h: u32) -> Vec<u8> {
+    let p = Vec.with_capacity<u8>(rgba_len(w, h))
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let c = if y * 2u32 < h { if x * 2u32 < w { RED } else { 0x0000ffffu32 } } else { if x * 2u32 < w { WHITE } else { 0x00ff00ffu32 } }
+            p.push_u32_be(c)
+        }
+    }
+    p
+}
+
+priv fn solid(w: u32, h: u32, color: u32) -> Vec<u8> {
+    let p = Vec.with_capacity<u8>(rgba_len(w, h))
+    for _ in 0u64..w.to_u64() * h.to_u64() { p.push_u32_be(color) }
+    p
+}
+
+test "DLR1 tags 16 and 17: images and videos" {
+    let l = DrawList.new()
+    l.push(picture(.{ x: 1.5, y: -2.0, w: 300.0, h: 200.0, radius: 12.0, fit: 2u8, opacity: 0.75 }, "/tmp/a longer path than fits inline \u{e9}.png"))
+    l.push(film(.{ x: 3.0, y: 4.0, w: 640.0, h: 360.0, radius: 8.0, fit: 1u8, opacity: 0.5 }, 12.345678901234, "/tmp/clip with a long enough name.mp4"))
+    l.push(picture(.{ w: 1.0, h: 1.0 }, ""))
+    let sizes = Vec.new<u64>()
+    let bytes = encode_dlr1(l, mut sizes)
+    assert sizes[0] == 30u64 + 42u64 && sizes[1] == 38u64 + 37u64 && sizes[2] == 30u64
+    assert bytes[20] == 16u8 && bytes[20u64 + 1u64 + sizes[0]] == 17u8
+    let got = decode_dlr1(bytes)?
+    assert got.cmds[0] is .DrawImage { x, y, w, h, radius, object_fit, opacity, path }
+        && x == 1.5 && y == -2.0 && w == 300.0 && h == 200.0 && radius == 12.0 && object_fit == 2u8 && opacity == 0.75 && path == "/tmp/a longer path than fits inline \u{e9}.png"
+    assert got.cmds[1] is .DrawVideo { object_fit, opacity, time_sec, path, .. } && object_fit == 1u8 && opacity == 0.5 && time_sec == 12.345678901234 && path == "/tmp/clip with a long enough name.mp4"
+    let again = Vec.new<u64>()
+    assert encode_dlr1(got, mut again) == bytes
+    // The same paths again cost nothing.
+    decode_dlr1_into(bytes, mut got)?
+    let allocs = std.perf.heap_allocs()
+    for _ in 0u32..10u32 { decode_dlr1_into(bytes, mut got)? }
+    assert std.perf.heap_allocs() == allocs
+    for n in 0u64..bytes.len() { assert rejects(bytes[0..n]) }
+    let bad = bytes.clone()
+    bad[21u64 + 30u64] = 0xffu8
+    assert rejects(bad)
+}
+
+test "images: formats, registration, missing paths" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let png = std.sys.Fs.read(repo_path("examples/baseline/frames/HelloMotion/frame-0075.png")?)?
+        assert !r.has_image("hello")
+        r.register_image_bytes("hello", png)?
+        assert r.has_image("hello") && !r.has_image("hell")
+        // At its own size it is copied pixel by pixel.
+        let c = one(mut r, picture(.{ w: 1920.0, h: 1080.0 }, "hello"), 1920u32, 1080u32)
+        assert c.pixels == decode_png(png)?.pixels
+        // The first registration of a file stands; it isn't decoded again.
+        r.register_image_bytes("hello", b"not an image")?
+
+        let img = image.Image { w: 32u32, h: 32u32, pixels: quarters(32u32, 32u32) }
+        for (name, data, tol) in [("png", image.png_encode(img)?, 0u32), ("bmp", image.bmp_encode(img)?, 0u32), ("webp", image.webp_encode(img)?, 12u32), ("jpeg", image.jpeg_encode(img, 95u32)?, 12u32)] {
+            r.register_image_bytes(name, data)?
+            let d = one(mut r, picture(.{ w: 32.0, h: 32.0 }, name), 32u32, 32u32)
+            for (x, y, want) in [(4u32, 4u32, RED), (28u32, 4u32, 0x0000ffffu32), (4u32, 28u32, WHITE), (28u32, 28u32, 0x00ff00ffu32)] {
+                for sh in [24u32, 16u32, 8u32, 0u32] { assert near((d.pixel(x, y) >> sh) & 255u32, (want >> sh) & 255u32, tol) }
+            }
+        }
+        // Unknown paths and broken files leave the picture alone.
+        assert (try r.register_image_bytes("bad", b"not an image")).is_err() && !r.has_image("bad")
+        assert ink(one(mut r, picture(.{ w: 32.0, h: 32.0 }, "bad"), 32u32, 32u32)) == 0.0
+        assert ink(one(mut r, film(.{ w: 32.0, h: 32.0 }, 0.0, "hello"), 32u32, 32u32)) == 0.0
+        // Straight alpha is premultiplied; registering raw pixels replaces.
+        r.register_image_rgba("half", 2u32, 2u32, solid(2u32, 2u32, 0xffffff80u32))
+        assert one(mut r, picture(.{ w: 2.0, h: 2.0 }, "half"), 2u32, 2u32).pixel(1u32, 1u32) == 0x808080ffu32
+        r.register_image("half", 2u32, 2u32, solid(2u32, 2u32, RED))
+        assert one(mut r, picture(.{ w: 2.0, h: 2.0 }, "half"), 2u32, 2u32).pixel(1u32, 1u32) == RED
+    }
+}
+
+test "object-fit, corners, opacity, clips and layers" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        // Twice as wide as high.
+        r.register_image_rgba("wide", 80u32, 40u32, quarters(80u32, 40u32))
+        let box = Place { x: 10.0, y: 10.0, w: 80.0, h: 80.0 }
+        let fill = one(mut r, picture(box, "wide"), 100u32, 100u32)
+        assert fill.pixel(12u32, 12u32) == RED && fill.pixel(87u32, 12u32) == 0x0000ffffu32 && fill.pixel(12u32, 87u32) == WHITE && fill.pixel(87u32, 87u32) == 0x00ff00ffu32
+        assert fill.pixel(9u32, 50u32) == BLACK && fill.pixel(90u32, 50u32) == BLACK
+        // Contain: 80 x 40 in the middle, bars above and below.
+        let contain = one(mut r, picture(.{ fit: 1u8, ..box }, "wide"), 100u32, 100u32)
+        assert contain.pixel(50u32, 29u32) == BLACK && contain.pixel(50u32, 70u32) == BLACK
+        assert contain.pixel(10u32, 30u32) == RED && contain.pixel(89u32, 30u32) == 0x0000ffffu32 && contain.pixel(89u32, 69u32) == 0x00ff00ffu32
+        // Cover: 160 x 80, of which the middle half shows.
+        let cover = one(mut r, picture(.{ fit: 2u8, ..box }, "wide"), 100u32, 100u32)
+        assert cover.pixel(10u32, 10u32) == RED && cover.pixel(47u32, 47u32) == RED && cover.pixel(52u32, 47u32) == 0x0000ffffu32 && cover.pixel(89u32, 89u32) == 0x00ff00ffu32
+        assert cover.pixel(9u32, 50u32) == BLACK && cover.pixel(50u32, 9u32) == BLACK
+        // None: its own size in the middle, cut by a smaller box.
+        let none = one(mut r, picture(.{ x: 30.0, y: 10.0, w: 40.0, h: 80.0, fit: 3u8 }, "wide"), 100u32, 100u32)
+        assert none.pixel(30u32, 30u32) == RED && none.pixel(69u32, 69u32) == 0x00ff00ffu32 && none.pixel(29u32, 40u32) == BLACK && none.pixel(50u32, 29u32) == BLACK
+
+        // Corners and soft edges are those of a filled rectangle.
+        r.register_image_rgba("white", 8u32, 8u32, solid(8u32, 8u32, WHITE))
+        for q in [Place { x: 10.0, y: 10.0, w: 60.0, h: 50.0, radius: 20.0 }, Place { x: 10.3, y: 9.6, w: 50.5, h: 41.2, radius: 7.0 }, Place { x: -20.0, y: -5.5, w: 60.0, h: 120.0, radius: 500.0 }] {
+            let a = one(mut r, picture(q, "white"), 80u32, 80u32)
+            let b = one(mut r, .FillRect { x: q.x, y: q.y, w: q.w, h: q.h, radius: q.radius, color: WHITE }, 80u32, 80u32)
+            assert compute_ssim(a, b).max_diff <= 1u32
+        }
+        let faint = one(mut r, picture(.{ opacity: 0.5, ..box }, "white"), 100u32, 100u32)
+        assert faint.pixel(50u32, 50u32) == 0x808080ffu32
+        assert ink(one(mut r, picture(.{ opacity: 0.0, ..box }, "white"), 100u32, 100u32)) == 0.0
+
+        // A quarter turn about the middle, at half opacity.
+        let l = DrawList.new()
+        l.push(turned(0.5, 50.0, 50.0, 1.0, 90.0, 0.0))
+        l.push(picture(box, "wide"))
+        l.push(.PopLayer)
+        let c = paint(mut r, l, 100u32, 100u32, BLACK)
+        assert c.pixel(75u32, 25u32) == 0x800000ffu32 && c.pixel(75u32, 75u32) == 0x000080ffu32
+        assert c.pixel(25u32, 25u32) == 0x808080ffu32 && c.pixel(25u32, 75u32) == 0x008000ffu32
+        let cut = DrawList.new()
+        cut.push(.PushClipRect { x: 20.0, y: 20.0, w: 30.0, h: 30.0, radius: 0.0 })
+        cut.push(picture(box, "white"))
+        cut.push(.PopClip)
+        assert ink(paint(mut r, cut, 100u32, 100u32, BLACK)) == 900.0
+        // Nonsense draws nothing, and doesn't trap.
+        for bad in [Place { w: 0.0, h: 10.0 }, Place { w: -5.0, h: 10.0 }, Place { w: std.f32.NAN, h: 10.0 }, Place { w: std.f32.INFINITY, h: 10.0 }, Place { w: 9.0, h: 9.0, opacity: std.f32.NAN }, Place { x: 1.0e9, w: 10.0, h: 10.0 }] {
+            for fit in [0u8, 1u8, 2u8, 3u8] { assert ink(one(mut r, picture(.{ fit, ..bad }, "wide"), 20u32, 20u32)) == 0.0 }
+        }
+    }
+}
+
+test "shrunk pictures are averaged" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        // Lines one pixel wide: skipping texels would show black, white or stripes.
+        let p = Vec.new<u8>()
+        for y in 0u32..301u32 { for x in 0u32..403u32 { p.push_u32_be(if (x + y) % 2u32 == 0u32 { WHITE } else { BLACK }) } }
+        r.register_image_rgba("checks", 403u32, 301u32, p)
+        for w in [190.0f32, 97.3f32, 31.0f32, 5.0f32] {
+            let c = one(mut r, picture(.{ w, h: w * 0.75 }, "checks"), 200u32, 160u32)
+            for x in 1u32..w.to_u32() - 1u32 { assert near(red(c, x, 2u32), 128u32, 3u32) }
+        }
+        // Position survives: an edge in the middle stays there.
+        r.register_image_rgba("big", 1024u32, 1024u32, quarters(1024u32, 1024u32))
+        let c = one(mut r, picture(.{ w: 100.0, h: 100.0 }, "big"), 100u32, 100u32)
+        assert c.pixel(48u32, 48u32) == RED && c.pixel(51u32, 51u32) == 0x00ff00ffu32
+        // A new frame replaces the shrunk copies too.
+        r.set_video_frame("v", 256u32, 256u32, solid(256u32, 256u32, RED))
+        assert one(mut r, film(.{ w: 20.0, h: 20.0 }, 0.0, "v"), 20u32, 20u32).pixel(10u32, 10u32) == RED
+        r.set_video_frame("v", 256u32, 256u32, solid(256u32, 256u32, WHITE))
+        assert one(mut r, film(.{ w: 20.0, h: 20.0 }, 0.1, "v"), 20u32, 20u32).pixel(10u32, 10u32) == WHITE
+        r.set_video_frame("v", 128u32, 64u32, solid(128u32, 64u32, RED))
+        assert one(mut r, film(.{ w: 20.0, h: 20.0 }, 0.2, "v"), 20u32, 20u32).pixel(10u32, 10u32) == RED
+    }
+}
+
+test "1080p video playback: time, no allocations" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let c = Canvas.new(1920u32, 1080u32)
+        let frames = [quarters(1920u32, 1080u32), solid(1920u32, 1080u32, RED)]
+        for (name, p) in [
+            ("full size", Place { w: 1920.0, h: 1080.0 }),
+            ("cover, corners, 1.17x", Place { x: 40.0, y: 60.0, w: 1800.0, h: 960.5, radius: 40.0, fit: 2u8 }),
+            ("shrunk 4x", Place { x: 100.0, y: 100.0, w: 480.0, h: 270.0, radius: 16.0, opacity: 0.9 }),
+        ] {
+            let l = DrawList.new()
+            l.push(film(p, 0.0, "clip"))
+            for f in frames { r.set_video_frame("clip", 1920u32, 1080u32, f); r.render(l, mut c) }
+            let allocs = std.perf.heap_allocs()
+            let set = std.u64.MAX
+            let draw = std.u64.MAX
+            for i in 0u64..12u64 {
+                let t0 = std.perf.now_ns()
+                r.set_video_frame("clip", 1920u32, 1080u32, frames[i % 2u64])
+                let t1 = std.perf.now_ns()
+                r.render(l, mut c)
+                set = std.num.min(set, t1 - t0)
+                draw = std.num.min(draw, std.perf.now_ns() - t1)
+            }
+            let extra = std.perf.heap_allocs() - allocs
+            std.sys.Stdio.eprintln("1080p video, $name: set ${set.to_f64() / 1000000.0} ms, draw ${draw.to_f64() / 1000000.0} ms, $extra allocations in 12 frames")
+            assert extra == 0u64
+        }
+    }
+}

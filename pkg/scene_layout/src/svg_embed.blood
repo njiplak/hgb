@@ -1,0 +1,89 @@
+namespace scene_layout
+
+// Rewrites the DLR1 list of a drawing (docs/MOTION_CANVAS_CONTRACT.md section 2) from view box units
+// to canvas pixels. A layer that scales would do too, but the rasterizer paints transformed layers at
+// their own size and then resamples them: a 24 unit icon would come out blurred.
+
+/// `p * scale + (x, y)`
+@derive(Copy) struct ViewMap { scale: f32, x: f32, y: f32 }
+
+@derive(Copy) struct Viewport { x: f32, y: f32, w: f32, h: f32 }
+
+const DLR_HEADER: u64 = 20
+const PUSH_CLIP_RECT: u8 = 12
+
+/// Copies the first floats of a command by the letters of `fields`: `x` and `y` are positions, `l`
+/// lengths, `.` floats or colours that stay, and `b` single bytes that stay.
+priv fn put_fields(mut out: std.bytes.Bytes, d: [u8], mut at: u64, m: ViewMap, fields: [u8]) {
+    for f in fields {
+        if f == 98 {
+            out.push_byte(d[at])
+            at = at + 1
+            continue
+        }
+        let bits = std.bytes.load_u32_le(d, at)
+        at = at + 4
+        if f == 46 {
+            out.push_u32_le(bits)
+            continue
+        }
+        let v = std.f32.from_bits(bits) * m.scale
+        if f == 120 { v = v + m.x }
+        if f == 121 { v = v + m.y }
+        out.push_u32_le(std.f32.to_bits(v))
+    }
+}
+
+/// Fields of a command after its tag, without the lists at the end. Empty for tags without fields.
+priv fn fields_of(tag: u8) -> Option<str> {
+    match tag {
+        1 => .Some(".bxy....ll"),
+        2 | 13 => .Some(""),
+        4 => .Some("xylll."),
+        5 => .Some("xylll.b"),
+        6 => .Some("xyllll."),
+        8 => .Some("xylllbxylxylb"),
+        9 => .Some("xyll..b.lll."),
+        10 => .Some("xyll..bbl.lll.b"),
+        11 => .Some("bbbb..lllll.."),
+        12 => .Some("xylll"),
+        _ => .None,
+    }
+}
+
+/// The list in canvas pixels, or `.None` when it is damaged or has commands that drawings don't use.
+/// A clip that opens the list becomes `clip`, with corners of `radius`.
+fn place_drawing(d: [u8], m: ViewMap, clip: Viewport, radius: f32) -> Option<Vec<u8>> {
+    if d.len() < DLR_HEADER || d[0..4] != b"DLR1" { return .None }
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    out.push_bytes(d[0..DLR_HEADER])
+    let at = DLR_HEADER
+    for i in 0..std.bytes.load_u32_le(d, 16) {
+        if at >= d.len() { return .None }
+        let tag = d[at]
+        let .Some(fields) = fields_of(tag) else { return .None }
+        let size: u64 = 0
+        for f in std.bytes.of_str(fields) { size = size + (if f == 98 { 1 } else { 4 }) }
+        at = at + 1
+        if d.len() - at < size { return .None }
+        let start = at
+        out.push_byte(tag)
+        if i == 0 && tag == PUSH_CLIP_RECT {
+            for v in [clip.x, clip.y, clip.w, clip.h, radius] { out.push_u32_le(std.f32.to_bits(v)) }
+            at = at + size
+        } else {
+            put_fields(mut out, d, mut at, m, std.bytes.of_str(fields))
+        }
+        // Gradient stops stay, dashes are lengths and points are positions.
+        let stops: u64 = if tag == 5 || tag == 8 { d[at - 1].to_u64() } else { 0 }
+        let dashes: u64 = if tag == 10 { d[at - 1].to_u64() } else if tag == 11 { d[start + 3].to_u64() } else { 0 }
+        let points: u64 = if tag == 11 { std.bytes.load_u32_le(d, at - 4).to_u64() } else { 0 }
+        if d.len() - at < (stops + points) * 8 + dashes * 4 { return .None }
+        out.push_bytes(d[at..at + stops * 8])
+        at = at + stops * 8
+        for _ in 0..dashes { put_fields(mut out, d, mut at, m, b"l") }
+        for _ in 0..points { put_fields(mut out, d, mut at, m, b"xy") }
+    }
+    if at != d.len() { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

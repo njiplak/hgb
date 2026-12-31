@@ -1,6 +1,6 @@
 // Drives the scenes of a project frame by frame; called by csrc/mc_bridge.c.
 import { Color, type Project, type SceneContext, consumesClock, currentVersion, threads, toColor, withScene } from './core';
-import { createView, resetNodes, type SceneDescription } from './2d';
+import { createView, playingVideos, resetNodes, type SceneDescription, type Sound, type Video } from './2d';
 import { native } from './dlr1';
 import { forgetFonts } from './layout';
 
@@ -30,6 +30,41 @@ let audioOffset = 0;
 /** Lengths of the scenes in frames, as far as they have been played. */
 let durations: (number | undefined)[] = [];
 
+/** Consecutive frames in which a video plays without a jump in time or volume. */
+interface SoundRun extends Sound {
+  frame: number;
+  frames: number;
+}
+interface AudioClip {
+  path: string;
+  timelineStartSec: number;
+  sourceTrimStartSec: number;
+  durationSec: number;
+  volume: number;
+}
+/** What the videos of each scene sound like, for the scenes with a known length. */
+let sounds: SoundRun[][] = [];
+
+/** The clips of a run in a scene that starts at `offset` seconds: one for every time the video loops. */
+function toClips(run: SoundRun, offset: number): AudioClip[] {
+  const { path, position, loop, duration, volume } = run;
+  const start = offset + run.frame / fps;
+  const end = position + run.frames / fps;
+  const clips: AudioClip[] = [];
+  const add = (from: number, to: number, origin: number) => {
+    if (to - from < 1e-6) return;
+    clips.push({ path, timelineStartSec: start + (from - position), sourceTrimStartSec: from - origin, durationSec: to - from, volume });
+  };
+  if (!(duration > 0)) add(position, end, 0);
+  else if (!loop) add(position, Math.min(end, duration), 0);
+  else {
+    for (let i = Math.floor(position / duration); i * duration < end; i++) {
+      add(Math.max(position, i * duration), Math.min(end, (i + 1) * duration), i * duration);
+    }
+  }
+  return clips;
+}
+
 /** A scene being played. */
 class Playback {
   readonly index: number;
@@ -37,6 +72,8 @@ class Playback {
   done = false;
   readonly context: SceneContext;
   private readonly frames: Generator<void, void, void>;
+  private readonly sounds: SoundRun[] = [];
+  private readonly heard = new Map<Video, SoundRun>();
 
   constructor(index: number) {
     this.index = index;
@@ -56,8 +93,31 @@ class Playback {
     this.step();
   }
   private step(): void {
-    this.done = !!withScene(this.context, () => this.frames.next()).done;
-    if (this.done) durations[this.index] = this.frame;
+    withScene(this.context, () => {
+      if (this.frame > 0) for (const video of playingVideos) video.advance();
+      this.done = !!this.frames.next().done;
+      if (!this.done) for (const video of playingVideos) this.listen(video);
+    });
+    if (this.done) {
+      durations[this.index] = this.frame;
+      sounds[this.index] = this.sounds;
+    }
+  }
+  /** Notes down what a video sounds like in the current frame. */
+  private listen(video: Video): void {
+    const sound = video.sound();
+    if (!sound) return;
+    const last = this.heard.get(video);
+    if (
+      last && last.frame + last.frames === this.frame && Math.abs(last.position + last.frames / fps - sound.position) < 1e-6 &&
+      last.path === sound.path && last.volume === sound.volume && last.loop === sound.loop
+    ) {
+      last.frames++;
+      return;
+    }
+    const run = { ...sound, frame: this.frame, frames: 1 };
+    this.heard.set(video, run);
+    this.sounds.push(run);
   }
   /** Plays until `frame`, or until the scene ends. */
   seek(frame: number): void {
@@ -106,6 +166,15 @@ function duration(index: number): number {
   return durations[index]!;
 }
 
+/** Index of the scene called `id`, or -1 for the whole project. */
+function findScene(id: string): number {
+  const only = scenes.findIndex(scene => scene.name === id);
+  if (id !== name && only < 0) {
+    throw new Error(`Unknown composition "${id}". Available: ${[name, ...scenes.map(scene => scene.name)].join(', ')}`);
+  }
+  return id === name ? -1 : only;
+}
+
 const host = {
   list(): string {
     scenes.forEach((_, i) => duration(i));
@@ -119,15 +188,35 @@ const host = {
     const total = scenes.every((_, i) => durations[i] !== undefined) ? parts.reduce((sum, part) => sum + part.durationInFrames, 1) : 0;
     return JSON.stringify([{ id: name, ...common, durationInFrames: total, audio: project.audio ?? '', audioOffset }, ...parts]);
   },
-  render(id: string, frame: number): void {
-    const only = scenes.findIndex(scene => scene.name === id);
-    if (id !== name && only < 0) {
-      throw new Error(`Unknown composition "${id}". Available: ${[name, ...scenes.map(scene => scene.name)].join(', ')}`);
+  /** The project's audio track and the sound of its videos, in seconds from the start of `id`. */
+  audioClips(id: string): string {
+    const only = findScene(id);
+    if (only >= 0) {
+      duration(only);
+      return JSON.stringify(sounds[only].flatMap(run => toClips(run, 0)));
     }
+    const clips: AudioClip[] = [];
+    let frames = 0;
+    for (let i = 0; i < scenes.length; i++) {
+      const length = duration(i);
+      clips.push(...sounds[i].flatMap(run => toClips(run, frames / fps)));
+      frames += length;
+    }
+    if (project.audio) {
+      const start = Math.max(0, audioOffset);
+      const durationSec = (frames + 1) / fps - start;
+      if (durationSec > 0) {
+        clips.unshift({ path: project.audio, timelineStartSec: start, sourceTrimStartSec: Math.max(0, -audioOffset), durationSec, volume: 1 });
+      }
+    }
+    return JSON.stringify(clips);
+  },
+  render(id: string, frame: number): void {
+    const only = findScene(id);
     if (frame >= 0) {
-      const last = id === name ? scenes.length - 1 : only;
+      const last = only < 0 ? scenes.length - 1 : only;
       let local = frame;
-      for (let i = id === name ? 0 : only; i <= last; i++) {
+      for (let i = Math.max(0, only); i <= last; i++) {
         const length = durations[i];
         if (length === undefined || local < length) {
           const playback = play(i, local);
@@ -138,7 +227,7 @@ const host = {
         }
         local -= durations[i]!;
       }
-      if (id === name && local === 0) {
+      if (only < 0 && local === 0) {
         draw(play(last, durations[last]!));
         return;
       }
@@ -150,6 +239,7 @@ const host = {
     forgetFonts();
     current = drawn = null;
     durations = [];
+    sounds = [];
   },
 };
 

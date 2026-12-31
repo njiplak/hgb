@@ -205,6 +205,10 @@ priv fn shape(list: DrawList) -> str {
             DrawCmd.FillLinearGradient { .. } => "g",
             DrawCmd.StrokeRect { .. } => "b",
             DrawCmd.TextRun { .. } => "t",
+            DrawCmd.TextRunStyled { .. } => "T",
+            DrawCmd.DrawImage { .. } => "i",
+            DrawCmd.DrawVideo { .. } => "v",
+            DrawCmd.SvgEmbed { .. } => "d",
         })
     }
     out

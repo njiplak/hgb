@@ -3,8 +3,9 @@
 //
 //   bun js/mc/bundle.mjs js/fixtures/mc/project.ts /tmp/hgb_mc_fixture.bundle.js
 //   clang -O2 -Icsrc csrc/test_mc_bridge.c csrc/mc_bridge.c vendor/quickjs/*.c \
-//     -framework CoreText -framework CoreGraphics -framework CoreFoundation -o /tmp/test_mc_bridge
+//     -framework CoreText -framework CoreGraphics -framework CoreFoundation -framework ImageIO -o /tmp/test_mc_bridge
 //   /tmp/test_mc_bridge [bundle.js]                     every frame of every scene
+//   /tmp/test_mc_bridge - media                         images, videos, custom fonts and audio clips (needs bun)
 //   leaks --atExit -- /tmp/test_mc_bridge /tmp/hgb_mc_fixture.bundle.js short
 //   /tmp/test_mc_bridge /tmp/hgb_mc_fixture.bundle.js dump <comp> <frame>
 #include "mc_bridge.h"
@@ -18,7 +19,10 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAX_COMPS = 64, OUT_CAP = 16 << 20 };
+enum { MAX_COMPS = 64, OUT_CAP = 16 << 20, TAGS = 18 };
+
+// Highest font family that may appear in a frame.
+static int max_family = 2;
 
 typedef struct {
     char id[128];
@@ -119,10 +123,10 @@ typedef struct {
     const char *problem;
 } Reader;
 
-static const char *const NAMES[16] = {"?",          "PushLayer", "PopLayer",     "BoxShadow",          "FillRect",
+static const char *const NAMES[TAGS] = {"?",          "PushLayer", "PopLayer",     "BoxShadow",          "FillRect",
                                       "FillLinear", "StrokeRect", "TextRunEx",   "FillRadialGradient", "FillCircle",
                                       "StrokeCircle", "PathCmd",  "PushClipRect", "PopClip",           "PushBlur",
-                                      "PopBlur"};
+                                      "PopBlur",      "DrawImage", "DrawVideo"};
 
 static uint32_t take(Reader *r, int size) {
     if (r->end - r->p < size) {
@@ -145,6 +149,15 @@ static float take_f32(Reader *r) {
     return f;
 }
 
+static double take_f64(Reader *r) {
+    uint64_t low = take(r, 4), bits = low | (uint64_t)take(r, 4) << 32;
+    double d;
+    memcpy(&d, &bits, 8);
+    if (!isfinite(d)) r->problem = "number is not finite";
+    if (bits == (uint64_t)1 << 63) r->problem = "negative zero";
+    return d;
+}
+
 static bool valid_utf8(const uint8_t *s, size_t n) {
     for (size_t i = 0; i < n;) {
         int extra = s[i] < 0x80 ? 0 : (s[i] & 0xE0) == 0xC0 ? 1 : (s[i] & 0xF0) == 0xE0 ? 2 : (s[i] & 0xF8) == 0xF0 ? 3 : -1;
@@ -159,12 +172,13 @@ static bool valid_utf8(const uint8_t *s, size_t n) {
 }
 
 // Decodes a whole frame. Returns NULL when it is valid. Fields are read in the
-// order of the contract: f = f32, b = u8, h = u16, c = u32 color, u = u32.
-static const char *validate(const uint8_t *data, size_t len, const Comp *comp, uint64_t counts[16], bool dump) {
-    static const char *const FIELDS[16] = {
+// order of the contract: f = f32, d = f64, b = u8, h = u16, c = u32 color, u = u32.
+static const char *validate(const uint8_t *data, size_t len, const Comp *comp, uint64_t counts[TAGS], bool dump) {
+    static const char *const FIELDS[TAGS] = {
         [1] = "fbffffffff", [2] = "", [3] = "fffffffffc", [4] = "fffffc", [5] = "ffffffb", [6] = "ffffffc",
         [7] = "ffffbbhccfbfffcu", [8] = "fffffbffffffb", [9] = "ffffffbcfffc", [10] = "ffffffbbfcfffcb",
         [11] = "bbbbccfffffcu", [12] = "fffff", [13] = "", [14] = "f", [15] = "",
+        [16] = "fffffbbfu", [17] = "fffffbbfdu",
     };
     Reader r = {data, data + len, NULL};
     if (len < 20 || memcmp(data, "DLR1", 4) != 0) return "bad magic";
@@ -177,7 +191,7 @@ static const char *validate(const uint8_t *data, size_t len, const Comp *comp, u
     int depth = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t tag = take(&r, 1);
-        if (tag < 1 || tag > 15) return "unknown tag";
+        if (tag < 1 || tag >= TAGS) return "unknown tag";
         counts[tag]++;
         double v[16];
         const char *types = FIELDS[tag];
@@ -186,6 +200,7 @@ static const char *validate(const uint8_t *data, size_t len, const Comp *comp, u
         for (; types[n]; n++) {
             char type = types[n];
             if (type == 'f') v[n] = take_f32(&r);
+            else if (type == 'd') v[n] = take_f64(&r);
             else v[n] = take(&r, type == 'b' ? 1 : type == 'h' ? 2 : 4);
             if (dump) type == 'c' ? printf(" #%08x", (unsigned)v[n]) : printf(" %g", v[n]);
         }
@@ -211,7 +226,7 @@ static const char *validate(const uint8_t *data, size_t len, const Comp *comp, u
             break;
         }
         case 7:
-            if (v[4] > 2 || v[5] > 1 || !(v[2] > 0) || v[6] < 100 || v[6] > 1000) return "bad text style";
+            if (v[4] > max_family || v[5] > 1 || !(v[2] > 0) || v[6] < 100 || v[6] > 1000) return "bad text style";
             if (v[15] == 0 || (size_t)(r.end - r.p) < (size_t)v[15]) return "bad text length";
             if (!valid_utf8(r.p, (size_t)v[15])) return "text is not UTF-8";
             if (dump) printf(" \"%.*s\"", (int)v[15], (const char *)r.p);
@@ -232,6 +247,15 @@ static const char *validate(const uint8_t *data, size_t len, const Comp *comp, u
                 if (dump && k < 8) printf("%s%g", k % 2 ? "," : " ", at);
             }
             break;
+        case 16: case 17: {
+            const size_t path = (size_t)v[n - 1];
+            if (!(v[2] > 0 && v[3] > 0 && v[4] >= 0) || v[5] > (tag == 16 ? 3 : 2) || v[6] != 0) return "bad media box";
+            if (!(v[7] >= 0 && v[7] <= 1) || (tag == 17 && !(v[8] >= 0))) return "bad opacity or time";
+            if (path == 0 || (size_t)(r.end - r.p) < path || !valid_utf8(r.p, path)) return "bad media path";
+            if (dump) printf(" \"%.*s\"", (int)path, (const char *)r.p);
+            r.p += path;
+            break;
+        }
         }
         if (dump) printf("\n");
         if (r.problem) return r.problem;
@@ -295,7 +319,7 @@ typedef struct {
 // Renders `limit` consecutive frames, timing the bridge alone. `hashes` is
 // written when `record`, and compared otherwise.
 static Pass step_through(uint64_t h, const Comp *c, int limit, uint8_t *out, uint8_t *previous, uint64_t *hashes,
-                         bool record, uint64_t counts[16]) {
+                         bool record, uint64_t counts[TAGS]) {
     Pass pass = {0};
     int64_t before = -1;
     for (int frame = 0; frame < limit; frame++) {
@@ -371,9 +395,313 @@ static void test_errors(uint64_t h, const Comp *c, uint8_t *out) {
     mc_free(0);
 }
 
+// ---- Images, videos and custom fonts ---------------------------------------
+
+static uint8_t *put_be(uint8_t *p, uint64_t v, int size) {
+    for (int i = size - 1; i >= 0; i--) *p++ = (uint8_t)(v >> (8 * i));
+    return p;
+}
+
+static uint8_t *open_box(uint8_t *p, const char *type) {
+    memcpy(p + 4, type, 4);
+    return p + 8;
+}
+
+static void close_box(uint8_t *start, const uint8_t *end) { put_be(start, (uint64_t)(end - start), 4); }
+
+// Writes the header of an MP4 file, without samples: 640x360, with a sound track or not.
+static void write_mp4(const char *path, uint32_t milliseconds, bool sound) {
+    uint8_t data[1024] = {0}, *p = data;
+    uint8_t *box = p;
+    p = open_box(p, "ftyp") + 8;
+    close_box(box, p);
+    // A box with a 64 bit size, which has to be skipped.
+    p = open_box(put_be(p, 1, 4) - 4, "mdat");
+    p = put_be(p, 24, 8) + 8;
+    uint8_t *moov = p;
+    p = open_box(p, "moov");
+    box = p;
+    p = open_box(p, "mvhd");
+    put_be(p + 12, 1000, 4);
+    put_be(p + 16, milliseconds, 4);
+    p += 100;
+    close_box(box, p);
+    for (int i = 0; i < (sound ? 2 : 1); i++) {
+        uint8_t *trak = p;
+        p = open_box(p, "trak");
+        box = p;
+        p = open_box(p, "tkhd");
+        if (i == 0) {
+            put_be(p + 76, 640 << 16, 4);
+            put_be(p + 80, 360 << 16, 4);
+        }
+        p += 84;
+        close_box(box, p);
+        uint8_t *mdia = p;
+        p = open_box(p, "mdia");
+        box = p;
+        p = open_box(p, "hdlr");
+        memcpy(p + 8, i == 0 ? "vide" : "soun", 4);
+        p += 24;
+        close_box(box, p);
+        close_box(mdia, p);
+        close_box(trak, p);
+    }
+    close_box(moov, p);
+    FILE *file = fopen(path, "wb");
+    CHECK(file && fwrite(data, 1, (size_t)(p - data), file) == (size_t)(p - data), "write %s", path);
+    if (file) fclose(file);
+}
+
+static void write_text(const char *dir, const char *name, const char *text) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *file = fopen(path, "w");
+    CHECK(file && fputs(text, file) >= 0, "write %s", path);
+    if (file) fclose(file);
+}
+
+static uint8_t *le32(uint8_t *p, uint32_t v) {
+    for (int i = 0; i < 4; i++) *p++ = (uint8_t)(v >> (8 * i));
+    return p;
+}
+
+static uint8_t *le_f32(uint8_t *p, float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    return le32(p, bits);
+}
+
+// The bytes that the contract asks for; `time` < 0 makes an image.
+static size_t media_command(uint8_t *out, const float box[5], float opacity, double time, const char *path) {
+    uint8_t *p = out;
+    *p++ = time < 0 ? 16 : 17;
+    for (int i = 0; i < 5; i++) p = le_f32(p, box[i]);
+    *p++ = 0; // fill
+    *p++ = 0; // reserved
+    p = le_f32(p, opacity);
+    if (time >= 0) {
+        uint64_t bits;
+        memcpy(&bits, &time, 8);
+        p = le32(le32(p, (uint32_t)bits), (uint32_t)(bits >> 32));
+    }
+    p = le32(p, (uint32_t)strlen(path));
+    memcpy(p, path, strlen(path));
+    return (size_t)(p - out) + strlen(path);
+}
+
+static void expect_media(const uint8_t *out, int64_t n, const char *what, const float box[5], float opacity, double time,
+                         const char *path) {
+    uint8_t wanted[2048];
+    size_t len = media_command(wanted, box, opacity, time, path);
+    CHECK(len == (time < 0 ? 31 : 39) + strlen(path), "%s: size of the command", what);
+    CHECK(n > 0 && memmem(out, (size_t)n, wanted, len) != NULL, "%s: command not found", what);
+}
+
+typedef struct {
+    const char *path;
+    double values[4]; // start, trim, duration, volume
+} Clip;
+
+static void expect_clips(uint64_t h, const char *id, const Clip *wanted, int count) {
+    static const char *const KEYS[] = {"\"timelineStartSec\":", "\"sourceTrimStartSec\":", "\"durationSec\":", "\"volume\":"};
+    char json[8192], path[1200];
+    int64_t needed = mc_list_audio_clips(h, (const uint8_t *)id, strlen(id), NULL, 0);
+    int64_t n = mc_list_audio_clips(h, (const uint8_t *)id, strlen(id), (uint8_t *)json, sizeof json - 1);
+    json[n > 0 ? n : 0] = 0;
+    CHECK(needed <= -2 && n == -needed, "clips of %s: %lld and %lld bytes: %s", id, (long long)needed, (long long)n, last_error(h));
+    printf("clips of %s: %s\n", id, json);
+    const char *at = strstr(json, "{\"path\"");
+    int found = 0;
+    for (; at; at = strstr(at + 1, "{\"path\""), found++) {
+        if (found >= count) continue;
+        read_string(at, "\"path\":\"", path, sizeof path);
+        CHECK(strcmp(path, wanted[found].path) == 0, "clip %d of %s: %s", found, id, path);
+        for (int i = 0; i < 4; i++) {
+            const char *value = strstr(at, KEYS[i]);
+            const double got = value ? strtod(value + strlen(KEYS[i]), NULL) : NAN;
+            CHECK(fabs(got - wanted[found].values[i]) < 1e-9, "clip %d of %s: %s%.17g", found, id, KEYS[i], got);
+        }
+    }
+    CHECK(found == count, "%s has %d clips instead of %d", id, found, count);
+}
+
+static const char MEDIA_PROJECT[] =
+    "import {makeProject} from '@motion-canvas/core';\n"
+    "import media from './media?scene';\nimport sound from './sound?scene';\n"
+    "import audio from './music.mp3';\n"
+    "export default makeProject({name: 'mc-media', scenes: [media, sound], audio});\n";
+
+static const char MEDIA_SCENE[] =
+    "import {Img, Layout, Rect, Txt, Video, makeScene2D} from '@motion-canvas/2d';\n"
+    "import {createRef} from '@motion-canvas/core';\n"
+    "import picture from '%s/examples/baseline/frames/HelloMotion/frame-0075.png';\n"
+    "import clip from './clip.MP4';\nimport font from './Any.ttf';\n"
+    "const same = (what, got, wanted) => { if (JSON.stringify(got) !== JSON.stringify(wanted)) throw new Error(`${what}: ${JSON.stringify(got)}`); };\n"
+    "const xy = v => [v.x, v.y];\n"
+    "function* frames(n) { for (let i = 0; i < n; i++) yield; }\n"
+    "export default makeScene2D(function* (view) {\n"
+    "  if (!font.endsWith('/Any.ttf')) throw new Error(font);\n"
+    "  same('probe', globalThis.__mc_probe_image(picture), [1920, 1080]);\n"
+    "  same('video probe', globalThis.__mc_probe_video(clip), [640, 360, 2, 1]);\n"
+    "  same('no video', globalThis.__mc_probe_video(picture), undefined);\n"
+    "  let error = ''; try { globalThis.__mc_probe_image('/nope.png'); } catch (e) { error = e.message; }\n"
+    "  same('missing image', error, 'Cannot read the image \"/nope.png\"');\n"
+    "  const img = createRef(), video = createRef(), half = createRef(), row = createRef(), free = createRef(), over = createRef();\n"
+    "  view.add(<>\n"
+    "    <Img ref={img} src={() => picture} />\n"
+    "    <Img ref={half} src={picture} width={960} x={-0} radius={20} opacity={0.5} clip />\n"
+    "    <Img src={picture} height={108} x={100} rotation={90} stroke={'#fff'} lineWidth={2} shadowColor={'#000'} shadowBlur={9} opacity={0.5} />\n"
+    "    <Layout layout ref={row} width={500} alignItems={'center'}><Img ref={free} src={picture} height={54} /><Rect grow={1} height={10} /></Layout>\n"
+    "    <Img ref={over} src={picture} size={[100, 100]} alpha={0.25} />\n"
+    "    <Txt fill={'#fff'} fontFamily={'\"Impact\", sans-serif'} text={'custom'} /><Txt fill={'#fff'} fontFamily={'nope, comic sans ms'} text={'other'} />\n"
+    "    <Txt fill={'#fff'} fontFamily={'Inter, Impact'} text={'inter'} /><Txt fill={'#fff'} fontFamily={'JetBrains Mono, Impact'} text={'mono'} />\n"
+    "    <Video ref={video} src={clip} width={320} position={[-800, -450]} radius={[8, 8, 8, 8]} />\n"
+    "  </>);\n"
+    "  same('natural', xy(img().naturalSize()), [1920, 1080]);\n"
+    "  same('auto', [img().width(), img().height()], [1920, 1080]);\n"
+    "  same('src', img().src(), picture);\n"
+    "  same('ratio', xy(half().size()), [960, 540]);\n"
+    "  same('flex', [xy(free().size()), xy(row().size()), free().x()], [[96, 54], [500, 54], -202]);\n"
+    "  same('box', xy(over().size()), [100, 100]);\n"
+    "  same('video', [xy(video().size()), xy(video().position()), video().isPlaying(), video().getCurrentTime()], [[320, 180], [-800, -450], false, 0]);\n"
+    "  same('signals', [video().volume(), video().playbackRate(), video().loop()], [1, 1, false]);\n"
+    "  video().seek(1.0);\n"
+    "  video().play();\n"
+    "  same('playing', [video().isPlaying(), video().getCurrentTime()], [true, 1]);\n"
+    "  yield* frames(10);\n"
+    "  video().pause();\n"
+    "  yield* frames(2);\n"
+    "  video().volume(0.5); video().playbackRate(1).play();\n"
+    "  yield* frames(30);\n"
+    "});\n";
+
+// 60 frames: loops, a mute, a removal, a double speed, and a clip without sound.
+static const char SOUND_SCENE[] =
+    "import {Video, makeScene2D} from '@motion-canvas/2d';\n"
+    "import {createRef} from '@motion-canvas/core';\n"
+    "import clip from './clip.MP4';\nimport silent from './silent.mov';\n"
+    "function* frames(n) { for (let i = 0; i < n; i++) yield; }\n"
+    "export default makeScene2D(function* (view) {\n"
+    "  const video = createRef();\n"
+    "  view.add(<><Video ref={video} src={clip} loop play /><Video src={silent} play /></>);\n"
+    "  video().seek(1.5);\n"
+    "  yield* frames(30);\n"
+    "  video().volume(0);\n"
+    "  yield* frames(15);\n"
+    "  video().volume(2).playbackRate(2);\n"
+    "  yield* frames(8);\n"
+    "  video().remove();\n"
+    "  yield* frames(7);\n"
+    "});\n";
+
+static int test_media(void) {
+    char dir[] = "/tmp/hgb_mc_media.XXXXXX", root[1024], text[8192], clip[1200], silent[1200], music[1200], picture[1200];
+    CHECK(mkdtemp(dir) && getcwd(root, sizeof root), "temporary folder");
+    snprintf(clip, sizeof clip, "%s/clip.MP4", dir);
+    snprintf(silent, sizeof silent, "%s/silent.mov", dir);
+    snprintf(music, sizeof music, "%s/music.mp3", dir);
+    snprintf(picture, sizeof picture, "%s/examples/baseline/frames/HelloMotion/frame-0075.png", root);
+    write_mp4(clip, 2000, true);
+    write_mp4(silent, 2000, false);
+    write_text(dir, "music.mp3", "");
+    write_text(dir, "Any.ttf", "");
+    write_text(dir, "project.ts", MEDIA_PROJECT);
+    write_text(dir, "project.meta", "{\"shared\":{\"size\":{\"x\":1920,\"y\":1080},\"audioOffset\":-0.25},\"rendering\":{\"fps\":30}}");
+    snprintf(text, sizeof text, MEDIA_SCENE, root);
+    write_text(dir, "media.tsx", text);
+    write_text(dir, "sound.tsx", SOUND_SCENE);
+    snprintf(text, sizeof text, "bun js/mc/bundle.mjs %s/project.ts %s/bundle.js", dir, dir);
+    CHECK(system(text) == 0, "bundling failed: %s", text);
+
+    snprintf(text, sizeof text, "%s/bundle.js", dir);
+    size_t len = 0;
+    uint8_t *code = read_file(text, &len), *out = malloc(OUT_CAP), *again = malloc(OUT_CAP);
+    if (!code || !out || !again) return 1;
+    uint64_t h = open_bundle(code, len);
+    const struct { uint8_t family; const char *path; } custom[] = {
+        {3, "/System/Library/Fonts/Supplemental/Impact.ttf"}, {4, "/System/Library/Fonts/Supplemental/Comic Sans MS.ttf"}};
+    for (int i = 0; i < 2; i++) {
+        size_t size = 0;
+        uint8_t *font = read_file(custom[i].path, &size);
+        CHECK(font && mc_register_font(h, custom[i].family, 400, 0, font, size) == 0, "%s: %s", custom[i].path, last_error(h));
+        free(font);
+    }
+    max_family = 4;
+
+    const Comp media = {.id = "media", .width = 1920, .height = 1080, .fps = 30};
+    uint64_t counts[TAGS] = {0};
+    const float video_box[5] = {0, 0, 320, 180, 8};
+    for (int frame = 0; frame < 42; frame++) {
+        int64_t n = render(h, &media, frame, out);
+        CHECK(n > 0, "frame %d: %s", frame, last_error(h));
+        if (n <= 0) break;
+        const char *problem = validate(out, (size_t)n, &media, counts, false);
+        CHECK(!problem, "frame %d: %s", frame, problem);
+        // Plays 10 frames from 1 s, rests for 2, and stops at the end of the clip.
+        double base = 1.0 + 10 / 30.0, time = frame <= 10 ? 1.0 + frame / 30.0 : frame <= 12 ? base : base + (frame - 12) / 30.0;
+        if (time > 2) time = 2;
+        char what[32];
+        snprintf(what, sizeof what, "video at %d", frame);
+        // Rounding may differ in the last bit after the pause: check those within a microsecond instead.
+        if (frame <= 10 || time == 2) {
+            expect_media(out, n, what, video_box, 1, time, clip);
+        } else {
+            uint8_t wanted[2048], *at = NULL;
+            size_t size = media_command(wanted, video_box, 1, time, clip);
+            at = memmem(out, (size_t)n, wanted, 27);
+            double got = -1;
+            if (at) memcpy(&got, at + 27, 8);
+            CHECK(at && fabs(got - time) < 1e-6 && memcmp(at + 35, wanted + 35, size - 35) == 0, "%s: %.17g", what, got);
+        }
+        if (frame > 0) continue;
+        expect_media(out, n, "image", (const float[]){0, 0, 1920, 1080, 0}, 1, -1, picture);
+        expect_media(out, n, "rounded image", (const float[]){480, 270, 960, 540, 20}, 0.5f, -1, picture);
+        expect_media(out, n, "turned image", (const float[]){964, 486, 192, 108, 0}, 1, -1, picture);
+        expect_media(out, n, "flex image", (const float[]){710, 513, 96, 54, 0}, 1, -1, picture);
+        expect_media(out, n, "stretched image", (const float[]){910, 490, 100, 100, 0}, 0.25f, -1, picture);
+        const struct { uint8_t family; const char *text; } runs[] = {{3, "custom"}, {4, "other"}, {0, "inter"}, {1, "mono"}};
+        for (int i = 0; i < 4; i++) {
+            // The text is the last field, 37 bytes and its length after the family.
+            uint8_t *at = memmem(out, (size_t)n, runs[i].text, strlen(runs[i].text));
+            while (at && at[-37] != runs[i].family) at = memmem(at + 1, (size_t)(out + n - at - 1), runs[i].text, strlen(runs[i].text));
+            CHECK(at != NULL, "font family of %s", runs[i].text);
+        }
+    }
+    CHECK(counts[16] == 5 * 42 && counts[17] == 42, "%llu images, %llu videos", (unsigned long long)counts[16], (unsigned long long)counts[17]);
+
+    // Seeking gives the same bytes as playing.
+    int64_t n = render(h, &media, 7, out);
+    CHECK(render(h, &media, 30, again) > 0 && render(h, &media, 7, again) == n && memcmp(out, again, (size_t)n) == 0, "seek");
+    CHECK(mc_list_audio_clips(h, (const uint8_t *)"nope", 4, out, OUT_CAP) == -1 && strstr(last_error(h), "Unknown composition"),
+          "clips of an unknown composition: %s", last_error(h));
+
+    // The second scene starts after 42 frames, and the project ends one frame after it.
+    const Clip clips[] = {
+        {music, {0, 0.25, 103 / 30.0, 1}},
+        {clip, {0, 1, 10 / 30.0, 1}},
+        {clip, {12 / 30.0, 1 + 10 / 30.0, 20 / 30.0, 0.5}},
+        {clip, {1.4, 1.5, 0.5, 1}},
+        {clip, {1.9, 0, 0.5, 1}},
+    };
+    const Clip alone[] = {{clip, {0, 1.5, 0.5, 1}}, {clip, {0.5, 0, 0.5, 1}}};
+    expect_clips(h, "mc-media", clips, 5);
+    expect_clips(h, "media", clips + 1, 2);
+    expect_clips(h, "sound", alone, 2);
+    mc_free(h);
+    free(code);
+    free(out);
+    free(again);
+    snprintf(text, sizeof text, "rm -r '%s'", dir);
+    CHECK(system(text) == 0, "clean up");
+    printf(failures ? "\n%d checks FAILED\n" : "\nAll checks passed\n", failures);
+    return failures != 0;
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/tmp/hgb_mc_fixture.bundle.js";
     const char *mode = argc > 2 ? argv[2] : "full";
+    if (strcmp(mode, "media") == 0) return test_media();
     size_t code_len = 0;
     uint8_t *code = read_file(path, &code_len);
     if (!code) {
@@ -381,7 +709,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     uint8_t *out = malloc(OUT_CAP), *previous = malloc(OUT_CAP);
-    uint64_t counts[16] = {0};
+    uint64_t counts[TAGS] = {0};
     static Comp comps[MAX_COMPS];
     double start = now_ms();
     uint64_t h = open_bundle(code, code_len);
@@ -448,7 +776,7 @@ int main(int argc, char **argv) {
                total.frames - total.held, total.held, total.ms, total.frames / total.ms * 1e3,
                (long long)total.bytes >> 20);
         printf("  commands:");
-        for (int tag = 1; tag < 16; tag++) printf(" %s=%llu", NAMES[tag], (unsigned long long)counts[tag]);
+        for (int tag = 1; tag < TAGS; tag++) printf(" %s=%llu", NAMES[tag], (unsigned long long)counts[tag]);
         printf("\n");
 
         // The project is the scenes one after another, plus the closing frame.

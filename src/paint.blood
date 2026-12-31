@@ -1,14 +1,15 @@
 namespace hgb
 
-/// Families of `DLR1` text (docs/MOTION_CANVAS_CONTRACT.md).
+/// Families of `DLR1` text (docs/MOTION_CANVAS_CONTRACT.md); custom fonts come after them.
 pub const SANS: u8 = 0
 pub const MONO: u8 = 1
 pub const MATH: u8 = 2
+priv const FIRST_CUSTOM: u64 = 3
 
 /// A font file, and what it is used for: static fonts have one weight, variable ones several.
 pub struct FaceFile { path: str, family: u8, italic: bool, weights: Vec<u16>, bytes: Vec<u8> }
 
-/// The three Inter faces, which are all that Remotion uses, and the families of Motion Canvas.
+/// The three Inter faces of Remotion, and all others: the families of Motion Canvas and custom fonts.
 pub struct Fonts { regular: Vec<u8>, semibold: Vec<u8>, extrabold: Vec<u8>, faces: Vec<FaceFile> }
 
 priv const SANS_FONT: str = "assets/fonts/InterVariable.ttf"
@@ -30,6 +31,33 @@ pub fn Fonts.load(dir: str, engine: Engine, sans: str) -> Fonts needs { std.sys.
     f.faces.push(read_face(std.path.join(SUPPLEMENTAL, upright), MATH, false, [400])?)
     f.faces.push(read_face(std.path.join(SUPPLEMENTAL, italic), MATH, true, [400])?)
     f
+}
+
+/// Adds the files that a Remotion project gave to `loadFont`.
+pub fn Fonts.add_project_faces(mut f: Fonts, faces: [CustomFace]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for c in faces {
+        // A variable font comes as one face per weight.
+        if (f.faces.find_index { g => g.path == c.path && g.family == c.familyId && g.italic == c.italic }) is .Some(i) {
+            f.faces[i].weights.push(c.weight)
+        } else {
+            f.faces.push(read_face(c.path, c.familyId, c.italic, [c.weight])?)
+        }
+    }
+}
+
+/// Adds font files for Motion Canvas, which finds them by their names. Files of one family belong
+/// together, whatever their order.
+pub fn Fonts.add_files(mut f: Fonts, paths: [str]) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let families: Vec<str> = []
+    for path in paths {
+        let bytes = std.sys.Fs.read(path)?
+        let info = font_info(bytes)
+        if info.family.is_empty() { fail AppError { text: "$path is not a TrueType font" } }
+        let id = families.find_index { name => name == info.family } ?? families.len()
+        if id == families.len() { families.push(info.family.clone()) }
+        if FIRST_CUSTOM + id > 255 { fail AppError { text: "too many font families" } }
+        f.faces.push(FaceFile { path: path.clone(), family: (FIRST_CUSTOM + id).to_u8(), italic: info.italic, weights: info.weights.clone(), bytes })
+    }
 }
 
 /// JetBrains Mono from the user's or the system's font folder, whichever build has all four
@@ -54,38 +82,46 @@ priv fn read_face(path: str, family: u8, italic: bool, weights: [u16]) -> FaceFi
     FaceFile { path: path.clone(), family, italic, weights: weights.to_vec(), bytes: std.sys.Fs.read(path)? }
 }
 
-priv fn Fonts.metrics(f: Fonts) -> scene_layout.FontSet fails { AppError } {
-    try { scene_layout.FontSet.from_bytes(f.regular, f.semibold, f.extrabold)? } catch {
+priv fn Fonts.metrics(f: Fonts, engine: Engine) -> scene_layout.FontSet fails { AppError } {
+    let set = try { scene_layout.FontSet.from_bytes(f.regular, f.semibold, f.extrabold)? } catch {
         e => fail AppError { text: "unusable font: $e" }
     }
+    // Motion Canvas text comes laid out.
+    if engine == .MotionCanvas { return set }
+    for face in f.faces {
+        for w in face.weights {
+            try { set.add_face(face.family, w, face.italic, face.bytes)? } catch {
+                e => fail AppError { text: "unusable font ${face.path}: $e" }
+            }
+        }
+    }
+    set
 }
 
-priv fn Fonts.rasterizer(f: Fonts, engine: Engine) -> raster.Rasterizer fails { AppError } {
+fn Fonts.rasterizer(f: Fonts) -> raster.Rasterizer fails { AppError } {
     let atlas = try { raster.FontAtlas.from_bytes(f.regular, f.semibold, f.extrabold)? } catch {
         _ => fail AppError { text: "unusable font" }
     }
-    if engine == .MotionCanvas {
-        for face in f.faces {
-            for w in face.weights {
-                try { atlas.add_face(face.family, w, face.italic, face.bytes)? } catch {
-                    _ => fail AppError { text: "unusable font ${face.path}" }
-                }
+    for face in f.faces {
+        for w in face.weights {
+            try { atlas.add_face(face.family, w, face.italic, face.bytes)? } catch {
+                _ => fail AppError { text: "unusable font ${face.path}" }
             }
         }
     }
     raster.Rasterizer.new(move atlas)
 }
 
-/// The same commands in the rasterizer's types.
-pub fn to_raster(move list: scene_layout.DrawList) -> raster.DrawList {
+/// The same commands in the rasterizer's types, with those of drawings in place of the drawings.
+pub fn to_raster(move list: scene_layout.DrawList) -> raster.DrawList fails { AppError } {
     let scene_layout.DrawList { cmds } = move list
-    let out = raster.DrawList { cmds: Vec.with_capacity<raster.DrawCmd>(cmds.len()) }
-    for c in move cmds { out.push(to_raster_cmd(move c)) }
-    out
+    let drawn = raster.DrawList { cmds: Vec.with_capacity<raster.DrawCmd>(cmds.len()) }
+    for c in move cmds { add_raster_cmd(mut drawn.cmds, move c)? }
+    drawn
 }
 
-priv fn to_raster_cmd(move c: scene_layout.DrawCmd) -> raster.DrawCmd {
-    match move c {
+priv fn add_raster_cmd(mut out: Vec<raster.DrawCmd>, move c: scene_layout.DrawCmd) fails { AppError } {
+    out.push(match move c {
         .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty } =>
             .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty },
         .PopLayer => .PopLayer,
@@ -93,39 +129,69 @@ priv fn to_raster_cmd(move c: scene_layout.DrawCmd) -> raster.DrawCmd {
             .BoxShadow { x, y, w, h, radius, dx, dy, blur, spread, color },
         .FillRect { x, y, w, h, radius, color } => .FillRect { x, y, w, h, radius, color },
         .FillLinearGradient { x, y, w, h, radius, angle_deg, stops } => {
-            let out = Vec.with_capacity<raster.GradStop>(stops.len())
-            for s in stops { out.push(raster.GradStop { pos: s.pos, color: s.color }) }
-            .FillLinearGradient { x, y, w, h, radius, angle_deg, stops: move out }
+            let same = Vec.with_capacity<raster.GradStop>(stops.len())
+            for s in stops { same.push(raster.GradStop { pos: s.pos, color: s.color }) }
+            .FillLinearGradient { x, y, w, h, radius, angle_deg, stops: move same }
         },
         .StrokeRect { x, y, w, h, radius, border_width, color } =>
             .StrokeRect { x, y, w, h, radius, border_width, color },
         .TextRun { x, y_baseline, font_size, font_weight, color, text } =>
             .TextRun { x, y_baseline, font_size, font_weight, color, text: move text },
-    }
+        .TextRunStyled { x, y_baseline, font_size, font_family, font_style, font_weight, color, text } => .TextRunEx {
+            x, y_baseline, font_size, letter_spacing: 0.0, font_family, font_style, font_weight, color, stroke_color: 0,
+            stroke_width: 0.0, stroke_first: false, shadow_blur: 0.0, shadow_dx: 0.0, shadow_dy: 0.0, shadow_color: 0, text: move text,
+        },
+        .DrawImage { x, y, w, h, radius, object_fit, opacity, path } =>
+            .DrawImage { x, y, w, h, radius, object_fit, opacity, path: move path },
+        .DrawVideo { x, y, w, h, radius, object_fit, opacity, time_sec, path } =>
+            .DrawVideo { x, y, w, h, radius, object_fit, opacity, time_sec, path: move path },
+        .SvgEmbed { x, y, w, h, view_x, view_y, view_w, view_h, dlr_bytes } => {
+            // Layout moves drawings to their place, unless it can't read them.
+            if view_x != x || view_y != y || view_w != w || view_h != h { fail AppError { text: "an <svg> has shapes that can't be placed" } }
+            let drawing = try { raster.decode_dlr1(dlr_bytes)? } catch {
+                std.Malformed { at } => fail AppError { text: "damaged <svg> at byte $at" }
+            }
+            let raster.DrawList { cmds } = move drawing
+            for shape in move cmds { out.push(move shape) }
+            return
+        },
+    })
 }
 
-/// Everything a thread needs to paint scenes of one engine. Glyphs, layers and scratch space are
-/// reused from scene to scene.
-pub struct Painter { priv engine: Engine, priv metrics: scene_layout.FontSet, priv r: raster.Rasterizer, priv list: raster.DrawList }
+/// Everything a thread needs to paint scenes of one engine. Glyphs, layers, scratch space, images and
+/// open videos are reused from scene to scene; `close` frees the videos.
+pub linear struct Painter {
+    priv engine: Engine, priv metrics: scene_layout.FontSet, priv r: raster.Rasterizer, priv list: raster.DrawList, priv reels: Reels,
+}
 
 pub fn Painter.new(engine: Engine, fonts: Fonts) -> Painter fails { AppError } {
-    Painter { engine, metrics: fonts.metrics()?, r: fonts.rasterizer(engine)?, list: raster.DrawList.new() }
+    let metrics = fonts.metrics(engine)?
+    let r = fonts.rasterizer()?
+    Painter { engine, metrics, r, list: raster.DrawList.new(), reels: Reels.new() }
+}
+
+pub fn Painter.close(move p: Painter) needs { VideoDec } {
+    let Painter { reels, .. } = move p
+    Reels.close(move reels)
 }
 
 /// Paints one scene as `JsEngine.render_frame` wrote it over a cleared canvas.
-pub fn Painter.paint(mut p: Painter, scene: [u8], mut canvas: raster.Canvas) fails { AppError } {
+pub fn Painter.paint(mut p: Painter, scene: [u8], mut canvas: raster.Canvas) needs { VideoDec, std.sys.Fs } fails { AppError } {
     match p.engine {
         .Remotion => {
             let list = try { scene_layout.layout_sir(scene, p.metrics)? } catch {
                 e => fail AppError { text: "layout failed: $e" }
             }
+            p.list = to_raster(move list)?
+            load_media(mut p.r, mut p.reels, mut p.list)?
             canvas.clear(0)
-            p.r.render(to_raster(move list), mut canvas)
+            p.r.render(p.list, mut canvas)
         },
         .MotionCanvas => {
             try { raster.decode_dlr1_into(scene, mut p.list)? } catch {
                 std.Malformed { at } => fail AppError { text: "damaged draw list at byte $at" }
             }
+            load_media(mut p.r, mut p.reels, mut p.list)?
             canvas.clear(0x000000ff)
             p.r.render(p.list, mut canvas)
         },

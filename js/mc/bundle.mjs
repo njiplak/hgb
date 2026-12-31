@@ -76,12 +76,12 @@ const result = await Bun.build({
         // The generated modules import real files through this prefix.
         build.onResolve({ filter: /^mc-file:/ }, ({ path }) => ({ path: path.slice("mc-file:".length), namespace: "file" }));
 
-        // Audio stays on disk: the encoder reads it by path.
-        build.onResolve({ filter: /\.(mp3|wav|m4a|aac|ogg|flac)$/i }, ({ path, importer }) => ({
+        // Media and fonts stay on disk: importing one gives its absolute path.
+        build.onResolve({ filter: /\.(png|jpe?g|webp|bmp|mp4|mov|m4v|mp3|wav|m4a|aac|ogg|flac|ttf|otf)$/i }, ({ path, importer }) => ({
           path: resolveModule(path, importer),
-          namespace: "mc-audio",
+          namespace: "mc-asset",
         }));
-        build.onLoad({ filter: /.*/, namespace: "mc-audio" }, ({ path }) => ({
+        build.onLoad({ filter: /.*/, namespace: "mc-asset" }, ({ path }) => ({
           loader: "js",
           contents: `export default ${JSON.stringify(path)};\n`,
         }));
@@ -101,7 +101,7 @@ if (!result.success) {
 }
 const scripts = result.outputs.filter((output) => output.kind === "entry-point");
 if (result.outputs.length !== 1 || scripts.length !== 1) {
-  console.error("Only code, scene and audio imports are supported:", result.outputs.map((o) => o.path).join(", "));
+  console.error("Only code, scene, image, video, audio and font imports are supported:", result.outputs.map((o) => o.path).join(", "));
   process.exit(1);
 }
 await mkdir(dirname(resolve(out)), { recursive: true });

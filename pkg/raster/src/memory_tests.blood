@@ -1,0 +1,157 @@
+namespace raster
+
+// Bounds on scratch memory, and proof that the bands and tiles behind them don't show.
+
+/// Paints on black with a chosen limit for layer surfaces.
+priv fn paint_limited(mut r: Rasterizer, l: DrawList, w: u32, h: u32, limit: u64) -> Canvas {
+    let c = Canvas.new(w, h)
+    c.clear(BLACK)
+    r.limit = limit
+    let _ = paint_range(mut r, l.cmds, 0u64, full_env(c, 0.0, 0.0, 0u32), mut c)
+    c
+}
+
+/// Everything that used to take memory without bound, on one 1080p frame: large glows, a moving
+/// headline, blurs over the full view (one of them very wide), nested groups, and a zoomed-out layer.
+priv fn heavy(t: f32) -> DrawList {
+    let l = DrawList.new()
+    l.push(backdrop())
+    for i in 0u32..6u32 {
+        let y = 90.0 + i.to_f32() * 170.0
+        l.push(path(.{ flags: PATH_CLOSED, fill: 0x30101fffu32, blur: 8.0 + i.to_f32() * 90.0, glow: CORAL }, [], [60.0 + t, y, 1860.0f32, y, 1860.0f32, y + 130.0, 60.0 + t, y + 130.0]))
+    }
+    // Far outside, but with a glow that would cover it all.
+    l.push(path(.{ flags: PATH_CLOSED, fill: WHITE, blur: 5000.0, glow: 0xffffff20u32 }, [], [-900000.0f32, -900000.0f32, 900000.0f32, -900000.0f32, 900000.0f32, 0.0f32, -900000.0f32, 0.0f32]))
+    l.push(text_ex(100.0 + t, 700.0, .{ size: 300.0, weight: 800u16, stroke: INK, width: 12.0, blur: 11.0, glow: CORAL }, "hgb GLOW 3D"))
+    l.push(text_ex(100.0 + t, 900.0, .{ size: 120.0, weight: 800u16, blur: 600.0, glow: CORAL }, "wide glow"))
+    l.push(shadow(400.0, 300.0, 900.0, 500.0, 40.0, 0.0, 30.0, 700.0 + t, 0.0, 0x00000080u32))
+    l.push(.PushBlur { radius: 5.9 })
+    l.push(group(0.8))
+    l.push(group(0.8))
+    l.push(fill(0.0, 0.0, 1920.0, 1080.0, 0.0, 0xff204020u32))
+    l.push(.PopLayer)
+    l.push(.PopLayer)
+    l.push(.PopBlur)
+    l.push(.PushBlur { radius: 280.0 })
+    l.push(fill(-3000.0, -3000.0, 4000.0, 9000.0, 0.0, 0x2040ff30u32))
+    l.push(text_ex(0.0, 500.0, .{ size: 200.0, blur: 30.0, glow: WHITE }, "inside a blur"))
+    l.push(.PopBlur)
+    l.push(turned(0.9, 960.0, 540.0, 0.12, 15.0, 0.0))
+    l.push(path(.{ width: 60.0, stroke: WHITE, blur: 80.0, glow: CORAL }, [], [-6000.0f32, -3000.0f32, 9000.0f32, 5000.0f32]))
+    l.push(fill(-7000.0, 2000.0, 15000.0, 90.0, 0.0, CORAL))
+    l.push(.PopLayer)
+    l
+}
+
+test "heavy glows and blurs at 1080p stay within their memory" {
+    provide { std.sys.Host } {
+        let r = full_setup()?
+        let c = Canvas.new(1920u32, 1080u32)
+        let peak = 0u64
+        let best = std.u64.MAX
+        let last = 0u64
+        for i in 0u32..24u32 {
+            let l = heavy(i.to_f32())
+            let before = std.perf.heap_allocs()
+            let t = std.perf.now_ns()
+            r.render(l, mut c)
+            best = std.num.min(best, std.perf.now_ns() - t)
+            last = std.perf.heap_allocs() - before
+            peak = std.num.max(peak, r.scratch_bytes())
+        }
+        dump("heavy", c)?
+        let still = heavy(23.0)
+        r.render(still, mut c)
+        let before = std.perf.heap_allocs()
+        for _ in 0u32..3u32 { r.render(still, mut c) }
+        let extra = std.perf.heap_allocs() - before
+        std.sys.Stdio.eprintln("heavy glow 1080p: peak scratch ${peak.to_f64() / 1048576.0} MB, best ${best.to_f64() / 1000000.0} ms, $last allocations in the last moving frame, $extra in 3 still ones")
+        assert peak < 100u64 * 1048576u64
+        assert extra == 0u64
+        assert last <= 40u64
+    }
+}
+
+test "text that zooms doesn't fill memory with glyphs" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let c = Canvas.new(1920u32, 1080u32)
+        for i in 0u32..150u32 {
+            let l = DrawList.new()
+            l.push(text(20.0, 700.0, 300.0 + i.to_f32() * 2.0, 800u16, WHITE, "ZOOMED"))
+            r.render(l, mut c)
+            assert r.scratch_bytes() < 40u64 * 1048576u64
+        }
+        // Dropping the cache doesn't change what is drawn.
+        let l = DrawList.new()
+        l.push(text(20.0, 60.0, 40.0, 600u16, WHITE, "after"))
+        let a = paint(mut r, l, 200u32, 80u32, BLACK)
+        let fresh = setup()?
+        assert a.pixels == paint(mut fresh, l, 200u32, 80u32, BLACK).pixels
+    }
+}
+
+test "bands of a blur join without a seam" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        // Large enough for several bands. Clipped to a part, the bands are elsewhere.
+        for radius in [3.0f32, 5.9f32, 7.0f32] {
+            let l = DrawList.new()
+            l.push(.PushBlur { radius })
+            for i in 0u32..12u32 { l.push(fill(i.to_f32() * 160.0, i.to_f32() * 90.0, 150.0, 300.0, 0.0, 0xffffffc0u32)) }
+            l.push(.PopBlur)
+            let whole = paint(mut r, l, 1920u32, 1080u32, BLACK)
+            let parts = DrawList.new()
+            for (y, h) in [(0.0f32, 333.0f32), (333.0f32, 290.0f32), (623.0f32, 457.0f32)] {
+                parts.push(.PushClipRect { x: 0.0, y, w: 1920.0, h, radius: 0.0 })
+                for c in l.cmds { parts.push(c.clone()) }
+                parts.push(.PopClip)
+            }
+            assert compute_ssim(whole, paint(mut r, parts, 1920u32, 1080u32, BLACK)).max_diff <= 1u32
+        }
+    }
+}
+
+test "tiles of a wide blur and of a zoomed-out layer join without a seam" {
+    provide { std.sys.Host } {
+        let r = full_setup()?
+        let wide = DrawList.new()
+        wide.push(.PushBlur { radius: 90.0 })
+        wide.push(fill(-200.0, 100.0, 700.0, 250.0, 60.0, CORAL))
+        wide.push(text_ex(20.0, 200.0, .{ size: 160.0, weight: 800u16, blur: 40.0, glow: 0x4fd1c5ffu32 }, "tiles"))
+        wide.push(.PopBlur)
+        let far = DrawList.new()
+        far.push(turned(1.0, 300.0, 200.0, 0.15, 20.0, 0.0))
+        far.push(path(.{ width: 60.0, stroke: WHITE, blur: 90.0, glow: CORAL }, [], [-1500.0f32, -900.0f32, 2200.0f32, 1300.0f32]))
+        far.push(text_ex(-1000.0, 600.0, .{ size: 500.0, weight: 800u16, fill: CORAL, blur: 60.0, glow: WHITE }, "zoomed out"))
+        far.push(.PopLayer)
+        for l in [wide, far] {
+            let whole = paint_limited(mut r, l, 600u32, 400u32, 1000000000u64)
+            let tiled = paint_limited(mut r, l, 600u32, 400u32, 150000u64)
+            assert ink(whole) > 10000.0
+            let d = compute_ssim(whole, tiled)
+            assert d.max_diff <= 3u32 && d.ssim > 0.999
+        }
+    }
+}
+
+test "very wide box shadows keep their profile and hole" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        // Sigma 200, which is far too much for a mask at full resolution.
+        let l = DrawList.new()
+        l.push(shadow(-4000.0, -1000.0, 2000.0, 3000.0, 0.0, 2600.0, 0.0, 400.0, 0.0, WHITE))
+        let c = paint(mut r, l, 1200u32, 300u32, BLACK)
+        assert r.scratch_bytes() < 24u64 * 1048576u64
+        for k in 0u32..19u32 {
+            let x = k * 30u32
+            let want = 0.5 * std.f64.erfc((x.to_f64() + 0.5 - 600.0) / 200.0 / std.f64.sqrt(2.0)) * 255.0
+            assert std.f64.abs(red(c, x, 150u32).to_f64() - want) < 5.0
+        }
+        let holed = DrawList.new()
+        holed.push(shadow(100.0, 100.0, 300.0, 200.0, 30.0, 0.0, 0.0, 500.0, 0.0, WHITE))
+        let h = paint(mut r, holed, 500u32, 400u32, BLACK)
+        assert red(h, 250u32, 200u32) == 0u32 && red(h, 101u32, 200u32) == 0u32
+        assert red(h, 98u32, 200u32) > 10u32 && red(h, 102u32, 102u32) > 10u32
+    }
+}

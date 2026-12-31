@@ -14,7 +14,7 @@ pub enum LayoutError {
     BadFont,
 }
 
-@derive(Copy, Eq, Show) pub enum NodeKind { Box, Text }
+@derive(Copy, Eq, Show) pub enum NodeKind { Box, Text, Image, Video, Svg }
 @derive(Copy, Eq, Show) pub enum Position { Relative, Absolute }
 @derive(Copy, Eq, Show) pub enum Display { Block, Flex, InlineBlock, None }
 @derive(Copy, Eq, Show) pub enum FlexDirection { Row, Column }
@@ -45,6 +45,9 @@ pub struct Transform2D {
 }
 
 /// One decoded `SIR1` node. `NaN` means "unset" for `max_width` and the four insets.
+///
+/// An `Image`, `Video` or `Svg` has no children, so its gaps carry its natural size instead:
+/// `col_gap` is the width and `row_gap` the height in px, 0 when unknown.
 pub struct SceneNode {
     pub kind: NodeKind = NodeKind.Box,
     pub position: Position = Position.Relative,
@@ -89,7 +92,30 @@ pub struct SceneNode {
     pub shadow: Option<BoxShadow> = .None,
     pub transform: Option<Transform2D> = .None,
     pub text: str = "",
+    /// 0 = the default Inter; others are faces from `FontSet.add_face`.
+    pub font_family: u8 = 0,
+    /// 0 = normal, 1 = italic.
+    pub font_style: u8 = 0,
+    /// Image and Video: 0 = fill, 1 = contain, 2 = cover, 3 = none (images only).
+    pub object_fit: u8 = 0,
+    /// Image and Video: path of the file.
+    pub src: str = "",
+    pub muted: bool = false,
+    pub volume: f32 = 1.0,
+    /// Video: position in the source, in seconds.
+    pub time_sec: f64 = 0.0,
+    /// Svg: the view box. Without one (width or height 0), a unit is a pixel of the content box.
+    pub view_x: f32 = 0.0,
+    pub view_y: f32 = 0.0,
+    pub view_w: f32 = 0.0,
+    pub view_h: f32 = 0.0,
+    /// Svg: a `DLR1` draw list in view box coordinates. When its first command is a `PushClipRect`,
+    /// that is the clip of the viewport, and layout widens it from the view box to the whole content box.
+    pub dlr_bytes: Vec<u8> = [],
 }
+
+/// Whether the node is an image, video or drawing, which has no children and may have a natural size.
+fn is_replaced(n: SceneNode) -> bool { n.kind != NodeKind.Box && n.kind != NodeKind.Text }
 
 pub struct SceneDoc {
     pub width: u32,
@@ -137,7 +163,7 @@ pub fn decode_sir(b: [u8]) -> SceneDoc fails { LayoutError } {
         if n.parent >= 0 {
             let p = n.parent.to_u64()
             if p >= i { fail LayoutError.BadParent { node: i } }
-            if nodes[p].kind == NodeKind.Text { fail LayoutError.BadParent { node: i } }
+            if nodes[p].kind != NodeKind.Box { fail LayoutError.BadParent { node: i } }
             depth = depths[p] + 1
             if depth > MAX_DEPTH { fail LayoutError.TooDeep { node: i } }
         } else if n.parent != -1 {
@@ -165,6 +191,9 @@ priv fn decode_node(b: [u8], mut at: u64, node: u64) -> SceneNode fails { Layout
         kind: match h[0] {
             0 => NodeKind.Box,
             1 => NodeKind.Text,
+            2 => NodeKind.Image,
+            3 => NodeKind.Video,
+            4 => NodeKind.Svg,
             _ => fail LayoutError.BadEnum { node },
         },
         position: match h[1] {
@@ -238,6 +267,8 @@ priv fn decode_node(b: [u8], mut at: u64, node: u64) -> SceneNode fails { Layout
         font_size: f32_at(h, 120),
         font_weight: std.bytes.load_u16_le(h, 124),
         line_height: f32_at(h, 128),
+        font_family: h[126],
+        font_style: if h[127] <= 1 { h[127] } else { fail LayoutError.BadEnum { node } },
     }
     if stop_count > 0 {
         need(b, at, 4 + stop_count * 8)?
@@ -271,13 +302,51 @@ priv fn decode_node(b: [u8], mut at: u64, node: u64) -> SceneNode fails { Layout
         })
         at = at + 24
     }
-    if n.kind == NodeKind.Text {
-        need(b, at, 4)?
-        let len = std.bytes.load_u32_le(b, at).to_u64()
-        at = at + 4
-        need(b, at, len)?
-        n.text = std.bytes.to_str(b[at..at + len]) catch { std.Malformed { .. } => fail LayoutError.BadUtf8 { node } }
-        at = at + len
+    match n.kind {
+        NodeKind.Box => {},
+        NodeKind.Text => { n.text = decode_str(b, mut at, node)? },
+        NodeKind.Image => {
+            need(b, at, 1)?
+            n.object_fit = b[at]
+            if n.object_fit > 3 { fail LayoutError.BadEnum { node } }
+            at = at + 1
+            n.src = decode_str(b, mut at, node)?
+        },
+        NodeKind.Video => {
+            need(b, at, 14)?
+            n.object_fit = b[at]
+            if n.object_fit > 2 || b[at + 1] > 1 { fail LayoutError.BadEnum { node } }
+            n.muted = b[at + 1] == 1
+            n.volume = f32_at(b, at + 2)
+            n.time_sec = std.f64.from_bits(std.bytes.load_u64_le(b, at + 6))
+            at = at + 14
+            n.src = decode_str(b, mut at, node)?
+        },
+        NodeKind.Svg => {
+            need(b, at, 16)?
+            n.view_x = f32_at(b, at)
+            n.view_y = f32_at(b, at + 4)
+            n.view_w = f32_at(b, at + 8)
+            n.view_h = f32_at(b, at + 12)
+            at = at + 16
+            n.dlr_bytes = decode_blob(b, mut at)?.to_vec()
+        },
     }
     n
+}
+
+/// A `u32` length and that many bytes.
+priv fn decode_blob(b: [u8], mut at: u64) -> [u8] fails { LayoutError } {
+    need(b, at, 4)?
+    let len = std.bytes.load_u32_le(b, at).to_u64()
+    at = at + 4
+    need(b, at, len)?
+    let from = at
+    at = at + len
+    b[from..from + len]
+}
+
+priv fn decode_str(b: [u8], mut at: u64, node: u64) -> str fails { LayoutError } {
+    let raw = decode_blob(b, mut at)?
+    std.bytes.to_str(raw) catch { std.Malformed { .. } => fail LayoutError.BadUtf8 { node } }
 }

@@ -16,7 +16,7 @@ struct Seg {
     last: u32 = 0,
     /// px per font unit.
     scale: f64 = 0.0,
-    weight: u16 = 400,
+    face: FaceKey = FaceKey {},
     width: f64 = 0.0,
     /// A line may break just before this segment.
     can_break: bool = false,
@@ -44,7 +44,7 @@ fn Pen.end(p: Pen) -> f64 { p.x + p.units.to_f64() * p.scale }
 fn Pen.advance(p: Pen, fonts: FontSet, s: Seg) -> Pen {
     if s.kind == SegKind.Atomic { return Pen { x: p.end() + s.width } }
     if s.owner == p.owner {
-        let kern = fonts.face(s.weight).kern_chars(p.last, s.first)
+        let kern = fonts.lookup(s.face).kern_chars(p.last, s.first)
         return Pen { units: p.units + kern + s.units, last: s.last, ..p }
     }
     Pen { x: p.end(), units: s.units, scale: s.scale, owner: s.owner, last: s.last }
@@ -80,8 +80,8 @@ fn InlineRun.push_atomic(mut r: InlineRun, owner: u64, width: f64) {
 }
 
 /// Appends text, collapsing whitespace across earlier text and dropping it at the start.
-fn InlineRun.push_text(mut r: InlineRun, fonts: FontSet, owner: u64, text: str, font_size: f32, weight: u16) {
-    let face = fonts.face(weight)
+fn InlineRun.push_text(mut r: InlineRun, fonts: FontSet, owner: u64, text: str, font_size: f32, key: FaceKey) {
+    let face = fonts.lookup(key)
     let scale = font_size.to_f64() / face.units_per_em.to_f64()
     let b: [u8] = text
     let at: u64 = 0
@@ -101,7 +101,7 @@ fn InlineRun.push_text(mut r: InlineRun, fonts: FontSet, owner: u64, text: str, 
                     first: 32,
                     last: 32,
                     scale,
-                    weight,
+                    face: key,
                 })
             }
             continue
@@ -112,7 +112,7 @@ fn InlineRun.push_text(mut r: InlineRun, fonts: FontSet, owner: u64, text: str, 
             owner,
             start: r.buf.len(),
             scale,
-            weight,
+            face: key,
             can_break: n > 0 && r.segs[n - 1].kind != SegKind.Word,
         }
         let from = at

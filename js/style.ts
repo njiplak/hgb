@@ -1,6 +1,8 @@
 // Resolves inline CSS into the numeric slots that csrc/qjs_bridge.c serializes.
 // Anything SIR1 cannot express throws, so a composition never renders subtly wrong.
 
+import { familyIdOf } from "./fonts";
+
 // Slot indices must match the enum in csrc/qjs_bridge.c.
 const enum Slot {
   Position, Display, FlexDirection, FlexWrap, Justify, AlignItems, BoxSizing,
@@ -12,6 +14,7 @@ const enum Slot {
   TextColor, FontSize, FontWeight, LineHeight,
   HasShadow, HasTransform, GradCount, GradAngle, GradStops,
   Shadow = GradStops + 16, Transform = Shadow + 5,
+  FontFamily = Transform + 6, FontStyle, ObjectFit,
 }
 const MAX_STOPS = 8;
 const enum Unit { Auto, Px, Percent }
@@ -21,20 +24,60 @@ type Native = {
   reset(): void;
   begin(width: number, height: number): void;
   box(parent: number): number;
-  text(parent: number, text: string, trim: number, color: number, size: number, weight: number, lineHeight: number): number;
+  text(
+    parent: number, text: string, trim: number, color: number, size: number, weight: number, lineHeight: number,
+    family: number, italic: number,
+  ): number;
+  image(parent: number, path: string): number;
+  video(parent: number, path: string, time: number, muted: boolean, volume: number): number;
+  svg(parent: number, x: number, y: number, width: number, height: number, dlr1: Uint8Array): number;
+  /** [width, height], from the header of an image file. */
+  probeImage(path: string): number[] | undefined;
+  /** [width, height, seconds, has sound] of an MP4, QuickTime, M4A or WAV file; 0 where unknown. */
+  probeMedia(path: string): number[] | undefined;
 };
 export const native: Native = (globalThis as any).__sirNative;
 if (!native) throw new Error("This bundle must run inside the hgb QuickJS bridge");
 const S = native.slots;
+
+/** Size given in px for the element whose style was just applied, 0 for any other. */
+export const pxWidth = (): number => (S[Slot.WidthUnit] === Unit.Px ? S[Slot.Width] : 0);
+export const pxHeight = (): number => (S[Slot.HeightUnit] === Unit.Px ? S[Slot.Height] : 0);
+/**
+ * Sets the size that an image, video or <svg> has by itself, and with it the aspect ratio. These have
+ * no children, so SIR1 carries it in their gaps: column gap = width, row gap = height, 0 = unknown.
+ */
+export function setNaturalSize(width: number, height: number): void {
+  S[Slot.ColGap] = width;
+  S[Slot.RowGap] = height;
+}
 
 // Typography inherited by the element being walked. lineHeightPx >= 0 means the
 // line height was an absolute length and must be re-divided by each font size.
 // SIR1 value for `line-height: normal`, which layout resolves from the font.
 export const NORMAL_LINE_HEIGHT = -1;
 
-export const inherited = { color: 0x000000ff, fontSize: 16, fontWeight: 400, lineHeight: NORMAL_LINE_HEIGHT, lineHeightPx: -1 };
+const INITIAL = {
+  color: 0x000000ff, fontSize: 16, fontWeight: 400, lineHeight: NORMAL_LINE_HEIGHT, lineHeightPx: -1,
+  fontFamily: 0, fontStyle: 0,
+};
+export type Typography = typeof INITIAL;
+export let inherited: Typography = { ...INITIAL };
 
-const viewport = { width: 0, height: 0 };
+/** Starts a new scope: changes to `inherited` no longer affect the returned value. */
+export function saveTypography(): Typography {
+  const saved = inherited;
+  inherited = { ...saved };
+  return saved;
+}
+export function restoreTypography(saved: Typography): void {
+  inherited = saved;
+}
+export function resetTypography(): void {
+  inherited = { ...INITIAL };
+}
+
+export const viewport = { width: 0, height: 0 };
 export function setViewport(width: number, height: number): void {
   viewport.width = width;
   viewport.height = height;
@@ -183,7 +226,7 @@ function parseColor(text: string): number {
   return bad("color", text);
 }
 
-function color(property: string, value: any): number {
+export function color(property: string, value: any): number {
   if (typeof value !== "string") return bad(property, value);
   if (value === "currentColor" || value === "currentcolor") return inherited.color;
   return colorCache.get(value, parseColor);
@@ -570,11 +613,14 @@ const PROPERTIES: Record<string, (value: any, property: string, style: any) => v
   fontSize: () => {},
   fontWeight: () => {},
   lineHeight: () => {},
+  fontFamily: () => {},
+  fontStyle: () => {},
+  objectFit: keyword(Slot.ObjectFit, { fill: 0, contain: 1, cover: 2, none: 3 }),
 };
 
 // No visual effect in this renderer.
 for (const name of (
-  "fontFamily cursor userSelect WebkitUserSelect pointerEvents willChange WebkitFontSmoothing " +
+  "cursor userSelect WebkitUserSelect pointerEvents willChange WebkitFontSmoothing " +
   "MozOsxFontSmoothing textRendering backfaceVisibility"
 ).split(" ")) {
   PROPERTIES[name] = () => {};
@@ -583,11 +629,12 @@ for (const name of (
 // Accepted only when set to the value the renderer already implements.
 const onlyValues: Record<string, any[]> = {
   overflow: ["visible"], overflowX: ["visible"], overflowY: ["visible"], visibility: ["visible"],
-  textAlign: ["left", "start"], textTransform: ["none"], textDecoration: ["none"], fontStyle: ["normal"],
+  textAlign: ["left", "start"], textTransform: ["none"], textDecoration: ["none"],
   whiteSpace: ["normal"], wordBreak: ["normal"], overflowWrap: ["normal"], letterSpacing: ["normal", 0],
   wordSpacing: ["normal", 0], minWidth: ["auto", 0], minHeight: ["auto", 0], maxHeight: ["none"],
   alignSelf: ["auto"], order: [0], zIndex: ["auto"], filter: ["none"],
   transformOrigin: ["center", "center center", "50% 50%"],
+  objectPosition: ["center", "center center", "50% 50%"],
 };
 for (const name in onlyValues) {
   PROPERTIES[name] = (value) => {
@@ -598,7 +645,7 @@ for (const name in onlyValues) {
 const HEADINGS: Record<string, [size: number, margin: number]> = {
   h1: [2, 0.67], h2: [1.5, 0.83], h3: [1.17, 1], h4: [1, 1.33], h5: [0.83, 1.67], h6: [0.67, 2.33],
 };
-const INLINE_TAGS = new Set(["span", "strong", "b", "label"]);
+const INLINE_TAGS = new Set(["span", "strong", "b", "label", "img", "svg", "@video"]);
 
 function setFontSize(value: number): void {
   inherited.fontSize = value;
@@ -611,6 +658,7 @@ export function applyDefaults(tag: string): void {
   if (INLINE_TAGS.has(tag)) {
     S[Slot.Display] = 2;
     if (tag === "strong" || tag === "b") inherited.fontWeight = 700;
+    else if (tag === "@video") S[Slot.ObjectFit] = 1;
     return;
   }
   const heading = HEADINGS[tag];
@@ -621,7 +669,7 @@ export function applyDefaults(tag: string): void {
 }
 
 function applyTypography(style: any): void {
-  const { color: c, fontSize, fontWeight, lineHeight } = style;
+  const { color: c, fontSize, fontWeight, lineHeight, fontFamily, fontStyle } = style;
   if (fontSize !== undefined && fontSize !== null && fontSize !== "inherit") {
     // em and % here refer to the parent's font size, which is still current.
     setFontSize(
@@ -635,6 +683,14 @@ function applyTypography(style: any): void {
     const n = fontWeight === "bold" ? 700 : fontWeight === "normal" ? 400 : +fontWeight;
     if (!(n >= 1 && n <= 1000)) bad("fontWeight", fontWeight);
     inherited.fontWeight = Math.round(n);
+  }
+  if (typeof fontFamily === "string" && fontFamily !== "" && fontFamily !== "inherit") {
+    inherited.fontFamily = familyIdOf(fontFamily);
+  }
+  if (fontStyle !== undefined && fontStyle !== null && fontStyle !== "" && fontStyle !== "inherit") {
+    const italic = fontStyle === "italic" || /^oblique\b/.test(fontStyle);
+    if (!italic && fontStyle !== "normal") bad("fontStyle", fontStyle);
+    inherited.fontStyle = italic ? 1 : 0;
   }
   if (lineHeight !== undefined && lineHeight !== null && lineHeight !== "inherit") {
     inherited.lineHeightPx = -1;
@@ -682,5 +738,7 @@ export function applyStyle(tag: string, style: any): number {
   S[Slot.FontSize] = inherited.fontSize;
   S[Slot.FontWeight] = inherited.fontWeight;
   S[Slot.LineHeight] = inherited.lineHeight;
+  S[Slot.FontFamily] = inherited.fontFamily;
+  S[Slot.FontStyle] = inherited.fontStyle;
   return S[Slot.Display];
 }
