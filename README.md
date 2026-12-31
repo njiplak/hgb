@@ -39,26 +39,38 @@ The name is short for hemoglobin, the pigment that gives blood its color.
 
 ## Benchmarks
 
-Three Remotion compositions from [examples/](examples/), 1920x1080 at 30 fps, rendered by Remotion 4.0.552
-and by `hgb` in turns, in one session. Every number is a median with its (min–max), and
-`bun bench.mjs` repeats all of them. They were measured with hgb 0.1.0, in H.264. Raw data: [examples/baseline/comparison.json](examples/baseline/comparison.json).
+Four Remotion compositions from [examples/](examples/), 1920x1080 at 30 fps, rendered by Remotion 4.0.552
+and by `hgb` 0.2.0 in turns, in one session, and a Motion Canvas trailer rendered by `hgb` alone. Times are
+medians with their (min–max), and `bun bench.mjs` repeats all of them. Raw data:
+[examples/baseline/comparison.json](examples/baseline/comparison.json).
 
 ### Render time
 
-Wall time of the whole command, from a prebuilt bundle, in seconds:
+Wall time of the whole command, from a prebuilt bundle, in seconds. HEVC is `--codec hevc --quality 0.65`:
 
-| Video | Remotion, default | Remotion, `--concurrency=10` | `hgb`, constant 30 fps | `hgb --vfr-holds` |
+| Video | Remotion, default | Remotion, `--concurrency=10` | `hgb`, H.264 | `hgb`, HEVC |
 |---|---:|---:|---:|---:|
-| `HelloMotion`, 150 frames | 2.38 (2.35–2.57) | 2.64 (2.06–2.79) | 0.67 (0.65–0.68) | 0.65 (0.64–0.67) |
-| `SlidesCaptions`, 300 frames | 3.59 (3.57–3.70) | 2.48 (2.41–2.54) | 1.22 (1.21–1.22) | 0.59 (0.58–0.61) |
-| `HgbLaunch`, 1,800 frames | 18.52 (18.50–18.72) | 12.41 (11.81–14.84) | 6.75 (6.75–6.76) | 5.66 (5.66–5.67) ¹ |
+| `HelloMotion`, 150 frames | 2.35 (2.33–2.38) | 2.11 (2.10–2.13) | 0.66 (0.65–0.66) | 0.68 (0.68–0.68) |
+| `SlidesCaptions`, 300 frames | 3.59 (3.55–3.60) | 2.47 (2.42–2.47) | 1.21 (1.21–1.21) | 1.25 (1.25–1.25) |
+| `HgbLaunch`, 1,800 frames | 18.52 (18.51–18.71) | 11.86 (11.72–12.10) | 6.86 (6.85–6.86) | 7.09 (7.09–7.09) |
+| `MediaOverlay`, 300 frames | 6.48 (6.39–6.69) | 6.42 (6.32–6.56) | 1.34 (1.33–1.35) | 1.38 (1.38–1.38) |
 
-- **Constant 30 fps is the fair comparison**, since Remotion writes that too. There `hgb` is 2.7 to 3.6 times
-  as fast as Remotion's default, and 1.8 times as fast on `HgbLaunch` when Remotion may use all ten cores.
-- `--vfr-holds` stores a still stretch as a few long frames instead of encoding every frame. It changes the
-  timing of the samples in the file, which some editors dislike. It gains nothing on `HelloMotion`, which
-  never stands still; 171 of 300 frames of `SlidesCaptions` and 304 of 1,800 of `HgbLaunch` are held.
-- ¹ At the size-matched bitrate described below. Bitrate made no difference to the speed of `hgb`.
+All of these have a constant 30 fps, which is the fair comparison, since Remotion writes that too. With H.264,
+`hgb` is 2.7 to 3.6 times as fast as Remotion's default on the first three videos, and 1.7 to 3.2 times as
+fast when Remotion may use all ten cores.
+
+**`MediaOverlay`** has an `<OffthreadVideo>`, an `<Img>`, inline `<svg>` and two sounds, and there `hgb` is 4.8
+times as fast with either concurrency. The clip under it is itself a render of `SlidesCaptions` by `hgb`, so
+this is a test of the media pipeline and not of camera footage.
+
+`--vfr-holds` stores a still stretch as a few long frames instead of encoding every frame. It changes the
+timing of the samples in the file, which some editors dislike, and Remotion has no counterpart to it:
+
+| Video | Constant 30 fps | `--vfr-holds` | Held frames |
+|---|---:|---:|---:|
+| `HelloMotion`, H.264 | 0.66 (0.65–0.66) | 0.65 (0.65–0.65) | 0 of 150 |
+| `SlidesCaptions`, H.264 | 1.21 (1.21–1.21) | 0.58 (0.58–0.58) | 171 of 300 |
+| `HgbLaunch`, HEVC | 7.09 (7.09–7.09) | 5.95 (5.95–5.96) | 304 of 1,800 |
 
 ### Bundling, and the two together
 
@@ -67,84 +79,115 @@ React and Remotion.
 
 | Step, in seconds | Remotion, no cache | Remotion, webpack cache | `hgb` |
 |---|---:|---:|---:|
-| Bundle | 3.26 (3.22–3.36) | 1.05 (1.04–1.12) | 0.03 (0.02–0.04) |
-| Bundle + render `HelloMotion` | 5.64 | 3.43 | 0.70 |
-| Bundle + render `SlidesCaptions` | 6.85 | 4.64 | 1.24 |
-| Bundle + render `HgbLaunch` | 21.78 | 19.57 | 6.78 |
+| Bundle | 3.30 (3.28–3.39) | 1.03 (1.02–1.06) | 0.02 (0.02–0.02) |
+| Bundle + render `HelloMotion` | 5.65 | 3.39 | 0.68 |
+| Bundle + render `SlidesCaptions` | 6.89 | 4.63 | 1.23 |
+| Bundle + render `HgbLaunch` | 21.82 | 19.56 | 6.88 |
+| Bundle + render `MediaOverlay` | 9.78 | 7.52 | 1.36 |
 
-The last three rows add the medians, with Remotion's default concurrency and `hgb` at 30 fps. As a check,
-`HelloMotion` was also timed from the `.ts` file to the MP4 in one command: 5.61 (5.45–5.85) for Remotion
-without its cache, 0.68 (0.68–0.69) for `hgb`.
+The rows below the first add the medians, with Remotion's default concurrency and `hgb` in H.264 at 30 fps. As a
+check, `HelloMotion` was also timed from the `.ts` file to the MP4 in one command: 5.30 (5.27–5.35) for
+Remotion without its cache, 0.67 (0.66–0.67) for `hgb`.
 
 ### File size and quality
 
-**Remotion compresses better.** Its default is x264 at CRF 18; `hgb` uses Apple's hardware encoder with a
-bitrate target. The SSIM here compares keyframes decoded from the MP4s with Remotion's lossless PNGs
-(1.0 is identical), as median and lowest:
+**Remotion's pictures are closer to its own lossless frames in every row.** Its default is x264 at CRF 18; `hgb`
+uses Apple's hardware encoder. The SSIM here compares keyframes decoded from the MP4s with Remotion's lossless
+PNGs (1.0 is identical), as median and lowest:
 
 | Video | Encoder | Size | Average bitrate | SSIM |
 |---|---|---:|---:|---:|
 | `HelloMotion` | Remotion | 0.68 MB | 1,083 kbps | 0.9974, lowest 0.9970 |
-| | `hgb` | 1.18 MB | 1,882 kbps | 0.9940, lowest 0.9938 |
+| | `hgb`, H.264 | 1.18 MB | 1,882 kbps | 0.9940, lowest 0.9938 |
+| | `hgb`, HEVC | 0.30 MB | 474 kbps | 0.9936, lowest 0.9933 |
 | `SlidesCaptions` | Remotion | 0.89 MB | 709 kbps | 0.9995, lowest 0.9992 |
-| | `hgb` | 1.83 MB | 1,461 kbps | 0.9963, lowest 0.9955 |
-| | `hgb --vfr-holds` | 1.49 MB | 1,189 kbps | 0.9963, lowest 0.9955 |
+| | `hgb`, H.264 | 1.83 MB | 1,461 kbps | 0.9963, lowest 0.9955 |
+| | `hgb`, H.264, `--vfr-holds` | 1.49 MB | 1,189 kbps | 0.9963, lowest 0.9955 |
+| | `hgb`, HEVC | 0.73 MB | 582 kbps | 0.9954, lowest 0.9947 |
 | `HgbLaunch` | Remotion | 3.61 MB | 481 kbps | 0.9992, lowest 0.9972 |
-| | `hgb` | 9.61 MB | 1,281 kbps | 0.9952, lowest 0.9900 |
-| | `hgb --bitrate 481227` | 3.54 MB | 473 kbps | 0.9945, lowest 0.9893 |
-| | `hgb --bitrate 481227 --vfr-holds` | 3.51 MB | 468 kbps | 0.9944, lowest 0.9893 |
+| | `hgb`, H.264 | 9.62 MB | 1,283 kbps | 0.9953, lowest 0.9922 |
+| | `hgb`, H.264, `--bitrate 481227` | 3.54 MB | 473 kbps | 0.9947, lowest 0.9914 |
+| | `hgb`, HEVC | 2.79 MB | 372 kbps | 0.9948, lowest 0.9914 |
+| | `hgb`, HEVC, `--vfr-holds` | 2.61 MB | 348 kbps | 0.9948, lowest 0.9914 |
+| `MediaOverlay` | Remotion | 1.96 MB | 1,564 kbps | 0.9994, lowest 0.9989 |
+| | `hgb`, H.264 | 3.42 MB | 2,736 kbps | 0.9981, lowest 0.9976 |
+| | `hgb`, HEVC | 1.24 MB | 994 kbps | 0.9969, lowest 0.9965 |
 
-- By default, files of `hgb` are 1.7 to 2.7 times as large. The 8 Mbps default is a target that these flat
-  pictures never reach; footage-like scenes would, at about 60 MB per minute.
+- In H.264, files of `hgb` are 1.7 to 2.7 times as large as Remotion's. The 8 Mbps default is a target that
+  these flat pictures never reach; footage-like scenes would, at about 60 MB per minute.
+- In HEVC they are 18 to 56% smaller than Remotion's x264 files. That compares two codecs at different
+  quality, not two encoders: Remotion can write HEVC too, which wasn't measured, and fewer players open it.
 - Most of the SSIM gap comes from how `hgb` paints, not from its encoder. Against its own lossless frames,
-  the `hgb` MP4 of `HgbLaunch` scores 0.9995, and 0.9985 at the matched size.
-- Remotion's hardware encoder (`--hardware-acceleration=required`) didn't change its time on
-  `SlidesCaptions`: 3.61 s, with a 3.68 MB file.
+  `HgbLaunch` scores 0.9995 in H.264 at the default bitrate, 0.9986 at the matched size and 0.9987 in HEVC.
+- Every file of `MediaOverlay`, by Remotion or `hgb`, has 300 video frames and stereo AAC at 48 kHz, equally loud (-17.1 dBFS RMS).
+- Remotion's hardware encoder (`--hardware-acceleration=required`) didn't make `SlidesCaptions` faster:
+  3.62 s (3.59–3.64), with a 3.68 MB file and an SSIM of 0.9999.
+
+### Motion Canvas trailer
+
+[examples/launch/](examples/launch/): 42 s, 1,261 frames of projected 3D, large glows and an AAC soundtrack.
+Motion Canvas itself renders in an open browser tab and wasn't timed, so this says nothing about a speedup.
+
+| Encoder | Time | Frames per second | Peak memory of `hgb` | Size | SSIM against own frames |
+|---|---:|---:|---:|---:|---:|
+| H.264, `--bitrate 6000000` | 19.35 s (19.24–19.46) | 65.2 | 386 MB (384–387) | 32.01 MB | 0.9973, lowest 0.9948 |
+| HEVC, `--quality 0.65` | 19.66 s (19.56–20.25) | 64.2 | 386 MB (382–387) | 9.00 MB | 0.9923, lowest 0.9871 |
+
+HEVC is 72% smaller here, but loses more of the picture. These scores measure only
+the loss in the encoder, on 7 frames; they can't be compared with the SSIM in the other tables.
 
 ### Memory
 
-Peak resident memory, in MB:
+Median peak of resident memory, in MB. `hgb` is in H.264; HEVC was within 2 MB of it:
 
-| Video | Remotion, all processes | Remotion, largest process | `hgb` | Encoder service |
-|---|---:|---:|---:|---:|
-| `HelloMotion` | 2,201 | 736 | 111 | 19 |
-| `SlidesCaptions` | 2,266 | 739 | 114 | 21 |
-| `HgbLaunch` | 2,402 | 750 | 161 | 21 |
+| Video | Remotion, all processes | Remotion, largest process | `hgb` | Encoder service | Decoder service |
+|---|---:|---:|---:|---:|---:|
+| `HelloMotion` | 2,203 | 736 | 111 | 29 | not used |
+| `SlidesCaptions` | 2,257 | 739 | 115 | 31 | not used |
+| `HgbLaunch` | 2,407 | 750 | 148 | 31 | not used |
+| `MediaOverlay` | 4,659 | 1,344 | 211 | 30 | 79 |
+| Motion Canvas trailer | | | 386 | 31 | not used |
 
-Neither Remotion number is exact: the sum over Node, Chrome and FFmpeg counts shared pages once per process,
-and the largest process leaves out the others. `hgb` is one process, but macOS encodes for it in
-`VTEncoderXPCService`, which its number omits; the last column is what that service held. Sums and the
-service were sampled every 200 ms, so short peaks can be missed.
+- Neither Remotion number is exact: the sum over Node, Chrome and FFmpeg counts shared pages once per process,
+  and the largest process leaves out the others. On `MediaOverlay` they also varied a lot, from 3,564 to
+  4,791 MB and from 695 to 1,534 MB.
+- `hgb` is one process, but macOS encodes and decodes for it in `VTEncoderXPCService` and
+  `VTDecoderXPCService`, which its number omits. Add the last two columns to it for a fairer total.
+- These services are shared with other programs, and held 10 MB (encoder) and 26 to 36 MB (decoder) before
+  the runs. The columns show everything they held.
+- Sums and services were sampled about every 200 ms, so short peaks can be missed.
 
 ### Accuracy
 
 `hgb verify examples/src/index.ts` compares 17 painted frames with Remotion's own PNGs, before any video
-encoding:
+encoding. `bench.mjs` does the same for 4 frames of `MediaOverlay`, whose media isn't in Git:
 
 | Composition | Keyframes | SSIM | Mean color error, of 255 |
 |---|---:|---:|---:|
 | `HelloMotion` | 4 | 0.9944–0.9978 | 0.25–0.54 |
 | `SlidesCaptions` | 5 | 0.9957–1.0000 | 0.00–0.62 |
 | `HgbLaunch` | 8 | 0.9927–0.9978 | 0.25–0.66 |
-| All | 17 | median 0.9958 | |
+| All of `hgb verify` | 17 | median 0.9958 | |
+| `MediaOverlay` | 4 | 0.9981–0.9994 | 1.57–1.81 |
 
 The lowest is frame 150 of `HgbLaunch`, at **0.9927**. The differences are mostly at the edges of letters,
 where single pixels can be far off. `hgb` imitates how Chrome on macOS thickens text with constants fitted
-to Inter. The MP4s also go through a BT.709 color conversion, which these PNGs don't.
+to Inter. `MediaOverlay` has the largest color error, although its SSIM is high: SSIM looks at brightness
+and structure, and hardly notices a small shift in color. The MP4s also go through a BT.709 color
+conversion, which these PNGs don't.
 
 ### Method and caveats
 
 - Apple M5, 10 cores, 16 GB, macOS 27.2, on battery; Node 26.15.1, Bun 1.4.5, Blood 0.0.27. One machine:
   yours will give other numbers.
-- 5 rounds for the short videos and 3 for the rest. Each round runs every variant once, in the reverse order
-  of the round before, with 4 s pauses. The load average was 3.4 at the start and 4.3 at the end.
-- An earlier session with 0.5 s pauses is not used. Remotion slowed down in the course of it, to 22.0 s for
-  `HgbLaunch` against 6.8 s for `hgb`, which would have flattered `hgb`.
+- 5 rounds for `HelloMotion` and `SlidesCaptions`, 3 for the rest. Each round runs every variant once, in the
+  reverse order of the round before, with 4 s pauses, so that heat and other programs reach all of them.
+- The machine wasn't idle: a browser and an editor were open. The load average was 4.2 at the start and
+  3.2 at the end, which includes the benchmark itself.
 - Remotion ran with its defaults (concurrency 5 here, JPEG frames, CRF 18), `hgb` with 2 painting threads.
-- The three compositions use only what `hgb` supports, and `hgb` was tuned against the first two. They are
-  text and flat shapes; they say nothing about footage, images or 3D.
-- HEVC and `--quality`, new in 0.2.0, aren't benchmarked here either.
-- Motion Canvas isn't benchmarked here.
+- The compositions use only what `hgb` supports, and `hgb` was tuned against the first two. They are mostly
+  text and flat shapes, and say nothing about camera footage.
+- SSIM is measured on 4 to 8 keyframes per video, not on every frame.
 
 ### Where Remotion and Motion Canvas still win
 
@@ -152,7 +195,7 @@ to Inter. The MP4s also go through a BT.709 color conversion, which these PNGs d
   supports a [subset](#what-works), and text only looks almost the same.
 - **Live preview** in Remotion Studio and the Motion Canvas editor. `hgb` has no preview.
 - **Platforms**: Linux, Windows, and Lambda for Remotion. `hgb` runs on Apple Silicon Macs only.
-- **Compression**: x264 gives better pictures at the same size, and Remotion has more codecs and formats.
+- **H.264 compression**: x264 gives better pictures at the same size, and Remotion has more codecs and formats.
 
 ## Requirements
 
@@ -232,8 +275,7 @@ bun examples/launch/make-audio.mjs out/hgb-launch-audio.wav
 hgb render examples/launch/project.ts hgb-launch --audio out/hgb-launch-audio.wav --bitrate 6000000 -o out/hgb-launch-trailer.mp4
 ```
 
-It is much heavier than the benchmarked videos, with projected 3D and large glows. On an Apple M5 its
-1,261 frames take about 20 s (62 to 64 fps), and memory peaks at around 400 MB.
+It is much heavier per frame than the Remotion examples: see [its numbers](#motion-canvas-trailer).
 
 | Option | Meaning |
 |---|---|

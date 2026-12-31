@@ -835,7 +835,7 @@ int main(int argc, char **argv) {
 #define COMP(id, frames) \
     "{\"id\":\"" id "\",\"width\":1920,\"height\":1080,\"fps\":30,\"durationInFrames\":" #frames "}"
     const char *want =
-        "[" COMP("HelloMotion", 150) "," COMP("SlidesCaptions", 300) "," COMP("SlidesCaptionsLong", 5400) "," COMP("HgbLaunch", 1800) "]";
+        "[" COMP("HelloMotion", 150) "," COMP("SlidesCaptions", 300) "," COMP("SlidesCaptionsLong", 5400) "," COMP("HgbLaunch", 1800) "," COMP("MediaOverlay", 300) "]";
     CHECK((size_t)n == strlen(want) && memcmp(out, want, (size_t)n) == 0, "list: %.*s", (int)n, (char *)out);
     CHECK(qjs_list_compositions(h, NULL, 0, out, 10) == -n, "list: needed size");
     printf("ok   compositions: %s\n", want);

@@ -34,7 +34,7 @@ Tests bundle TypeScript with `bun`, so it has to be on `PATH`. Build the binary 
 | `js/`, `js/mc/` | Remotion shim (with media, SVG and fonts), Motion Canvas runtime, and their bundlers |
 | `examples/`, `js/fixtures/` | Example compositions with reference frames, test projects |
 | `docs/` | Binary formats and C interfaces |
-| `bench.mjs` | Interleaved benchmark against Remotion; writes `out/benchmark_comparison.json` |
+| `bench.mjs` | Interleaved benchmark against Remotion; writes `out/benchmark_comparison.json` and its summary `examples/baseline/comparison.json` |
 | `install.sh`, `scripts/package-release.sh` | Installer, and the release archive it unpacks |
 | `.github/workflows/` | `ci.yml` (checks, tests, packaging) and `release.yml` (runs on `v*` tags) |
 

@@ -5,6 +5,10 @@ import {
   slidesMetadata,
 } from "./02-slides-captions/SlidesCaptions";
 import { HgbLaunch } from "./03-hgb-launch/HgbLaunch";
+import {
+  MEDIA_OVERLAY_FRAMES,
+  MediaOverlay,
+} from "./04-media-overlay/MediaOverlay";
 import { loadFonts } from "./fonts";
 
 void loadFonts();
@@ -37,6 +41,12 @@ export const Root: React.FC = () => (
       id="HgbLaunch"
       component={HgbLaunch}
       durationInFrames={1800}
+      {...VIDEO}
+    />
+    <Composition
+      id="MediaOverlay"
+      component={MediaOverlay}
+      durationInFrames={MEDIA_OVERLAY_FRAMES}
       {...VIDEO}
     />
   </>

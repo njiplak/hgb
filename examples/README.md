@@ -14,6 +14,7 @@ text uses the Inter TTFs in `public/fonts/` (SIL OFL).
 | `HelloMotion` | 150 | `Sequence`, `spring`, `interpolate`, gradients, rounded cards, shadows, opacity/translate/scale/rotate |
 | `SlidesCaptions` | 300 | Flexbox, wrapped text, slides, progress bar, word-by-word captions, static holds |
 | `HgbLaunch` | 1800 | A one-minute launch video for `hgb`: six 10-second chapters with wipes, cards, a typed terminal, a timeline strip and static holds |
+| `MediaOverlay` | 300 | A clip in `<OffthreadVideo>`, an `<Img>`, inline `<svg>`, a lower third, captions, and an `<Audio>` mixed with the clip's sound |
 | `SlidesCaptionsLong` | 5400 | The same slides repeated for 3 minutes; not part of `npm run bench` |
 
 Each `SlidesCaptions` slide lasts 100 frames. Frames 48-99 of every slide are
@@ -23,6 +24,11 @@ identical (52 frames, 1.73 s), so the static ranges are 48-99, 148-199 and
 `HgbLaunch` mixes continuous motion with stretches that settle. Its fourth
 chapter holds on purpose: frames 1080-1159 are identical (80 frames, 2.67 s).
 The timing constants are in `src/03-hgb-launch/Holds.tsx`.
+
+`MediaOverlay` needs media files that aren't in Git. `bun bench.mjs --media` in the repository root makes them
+in `public/generated/`, with a built `out/hgb`: a clip (`SlidesCaptions` rendered by `hgb`, with a synthetic
+tone), a picture (a frame of `HelloMotion`) and a WAV of chords. Without them, only `MediaOverlay` fails. Its
+reference frames are made by `bun bench.mjs` in `out/media_frames/` and aren't part of `hgb verify`.
 
 ## Usage
 
@@ -34,6 +40,7 @@ npm run studio                # preview
 npm run render:hello          # out/HelloMotion.mp4
 npm run render:slides         # out/SlidesCaptions.mp4
 npx remotion render HgbLaunch out/HgbLaunch.mp4
+npx remotion render MediaOverlay out/MediaOverlay.mp4   # after bun bench.mjs --media
 npm run render:slides-long    # out/SlidesCaptionsLong.mp4
 
 # any other length
@@ -45,7 +52,8 @@ After the install and browser download, everything runs offline.
 ## Benchmark
 
 `bun bench.mjs` in the repository root renders these compositions with Remotion and `hgb` in turns; that is
-where the numbers in the main README come from, and `baseline/comparison.json` is its output. The script
+where the numbers in the main README come from, and it writes `baseline/comparison.json`. It also times the
+trailer in `launch/` with `hgb` alone. The script
 here measures Remotion alone and captures the reference frames:
 
 ```sh
