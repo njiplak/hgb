@@ -1,0 +1,863 @@
+namespace raster
+
+priv const CORAL: u32 = 0xff7a59ffu32
+priv const INK: u32 = 0x0b1026ffu32
+
+/// Four weights of JetBrains Mono where it is installed, or else Courier New.
+priv fn mono_files() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    for dir in ["$home/Library/Fonts", "/Library/Fonts"] {
+        for name in ["JetBrainsMonoNLNerdFont", "JetBrainsMonoNL", "JetBrainsMonoNerdFont", "JetBrainsMono"] {
+            let found: Vec<str> = []
+            for style in ["Regular", "Medium", "SemiBold", "Bold"] {
+                let path = "$dir/$name-$style.ttf"
+                if std.sys.Fs.exists(path)? { found.push(path) }
+            }
+            if found.len() == 4u64 { return found }
+        }
+    }
+    let courier = "/System/Library/Fonts/Supplemental/Courier New"
+    ["$courier.ttf", "$courier.ttf", "$courier Bold.ttf", "$courier Bold.ttf"]
+}
+
+/// Inter plus the Mac's own monospace font and STIX Two Text (or Georgia).
+priv fn full_atlas() -> FontAtlas needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let a = load_atlas()?
+    let mono = mono_files()?
+    for i in 0u64..4u64 { a.add_face(1u8, [400u16, 500u16, 600u16, 700u16][i], false, std.sys.Fs.read(mono[i])?)? }
+    let dir = "/System/Library/Fonts/Supplemental"
+    if std.sys.Fs.exists("$dir/STIXTwoText.ttf")? {
+        a.add_face(2u8, 400u16, false, std.sys.Fs.read("$dir/STIXTwoText.ttf")?)?
+        a.add_face(2u8, 400u16, true, std.sys.Fs.read("$dir/STIXTwoText-Italic.ttf")?)?
+    } else {
+        a.add_face(2u8, 400u16, false, std.sys.Fs.read("$dir/Georgia.ttf")?)?
+        a.add_face(2u8, 400u16, true, std.sys.Fs.read("$dir/Georgia Italic.ttf")?)?
+    }
+    a
+}
+
+priv fn full_setup() -> Rasterizer needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } { Rasterizer.new(full_atlas()?) }
+
+/// Paints one command on black.
+priv fn one(mut r: Rasterizer, move c: DrawCmd, w: u32, h: u32) -> Canvas {
+    let l = DrawList.new()
+    l.push(move c)
+    paint(mut r, l, w, h, BLACK)
+}
+
+priv fn close_to(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+priv fn dump(name: str, c: Canvas) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    if std.sys.Env.var("RASTER_DUMP") is .Some(dir) { std.sys.Fs.write("$dir/$name.png", encode_png(c)?)? }
+}
+
+priv fn disc(cx: f32, cy: f32, rx: f32, ry: f32, start: f32, end: f32, closed: bool, color: u32, blur: f32, dy: f32, glow: u32) -> DrawCmd {
+    .FillCircle { cx, cy, rx, ry, start_angle_deg: start, end_angle_deg: end, closed, color, shadow_blur: blur, shadow_dx: 0.0, shadow_dy: dy, shadow_color: glow }
+}
+
+priv fn ring(cx: f32, cy: f32, r: f32, start: f32, end: f32, closed: bool, cap: u8, width: f32, color: u32, dashes: [f32]) -> DrawCmd {
+    .StrokeCircle {
+        cx, cy, rx: r, ry: r, start_angle_deg: start, end_angle_deg: end, closed, line_cap: cap, line_width: width, color, dashes: dashes.to_vec(),
+        shadow_blur: 0.0, shadow_dx: 0.0, shadow_dy: 0.0, shadow_color: 0u32,
+    }
+}
+
+@derive(Copy)
+priv struct Pen { flags: u8 = 0u8, cap: u8 = 0u8, join: u8 = 0u8, fill: u32 = 0u32, stroke: u32 = 0xffffffffu32, width: f32 = 0.0, arrow: f32 = 0.0, blur: f32 = 0.0, glow: u32 = 0u32 }
+
+priv fn path(p: Pen, dashes: [f32], points: [f32]) -> DrawCmd {
+    .PathCmd {
+        flags: p.flags, line_cap: p.cap, line_join: p.join, fill_color: p.fill, stroke_color: p.stroke, line_width: p.width, arrow_size: p.arrow,
+        shadow_blur: p.blur, shadow_dx: 0.0, shadow_dy: 0.0, shadow_color: p.glow, dashes: dashes.to_vec(), points: points.to_vec(),
+    }
+}
+
+@derive(Copy)
+priv struct Type { size: f32, family: u8 = 0u8, style: u8 = 0u8, weight: u16 = 400u16, spacing: f32 = 0.0, fill: u32 = 0xffffffffu32, stroke: u32 = 0u32, width: f32 = 0.0, first: bool = true, blur: f32 = 0.0, glow: u32 = 0u32 }
+
+priv fn text_ex(x: f32, y: f32, t: Type, s: str) -> DrawCmd {
+    .TextRunEx {
+        x, y_baseline: y, font_size: t.size, letter_spacing: t.spacing, font_family: t.family, font_style: t.style, font_weight: t.weight,
+        color: t.fill, stroke_color: t.stroke, stroke_width: t.width, stroke_first: t.first,
+        shadow_blur: t.blur, shadow_dx: 0.0, shadow_dy: 0.0, shadow_color: t.glow, text: s.clone(),
+    }
+}
+
+/// A typical Motion Canvas backdrop: a radial gradient over the whole view.
+priv fn backdrop() -> DrawCmd {
+    .FillRadialGradient {
+        x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, radius: 0.0, is_circle: false, cx0: 960.0, cy0: 460.0, r0: 0.0, cx1: 960.0, cy1: 460.0, r1: 1150.0,
+        stops: [GradStop { pos: 0.0, color: 0x1d2547ffu32 }, GradStop { pos: 1.0, color: INK }].to_vec(),
+    }
+}
+
+/// Outline of a map pin: a circle's upper part drawn out to a point below.
+priv fn pin(cx: f32, cy: f32, r: f32) -> Vec<f32> {
+    let p = Vec.new<f32>()
+    for i in 0u32..=60u32 {
+        let (s, c) = std.f32.sin_cos((150.0 + 240.0 * i.to_f32() / 60.0) * std.f32.PI / 180.0)
+        p.push(cx + r * c)
+        p.push(cy + r * s)
+    }
+    p.push(cx)
+    p.push(cy + r * 2.0)
+    p
+}
+
+// ---------------------------------------------------------------------------------------------
+// DLR1
+// ---------------------------------------------------------------------------------------------
+
+priv fn put_f32s(mut b: Vec<u8>, xs: [f32]) { for x in xs { b.push_u32_le(std.f32.to_bits(x)) } }
+
+priv fn put_stops(mut b: Vec<u8>, stops: [GradStop]) {
+    b.push(stops.len().to_u8())
+    for s in stops { put_f32s(mut b, [s.pos]); b.push_u32_le(s.color) }
+}
+
+/// Reference encoder, field by field from the contract. Returns the size of each record too.
+priv fn encode_dlr1(l: DrawList, mut sizes: Vec<u64>) -> Vec<u8> {
+    let b = b"DLR1".to_vec()
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(1920u32)
+    b.push_u32_le(1080u32)
+    b.push_u32_le(l.cmds.len().to_u32())
+    for c in l.cmds {
+        let start = b.len()
+        match c {
+            .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty } => {
+                b.push(1u8)
+                put_f32s(mut b, [opacity])
+                b.push(if has_transform { 1u8 } else { 0u8 })
+                put_f32s(mut b, [cx, cy, m00, m01, m10, m11, tx, ty])
+            },
+            .PopLayer => b.push(2u8),
+            .BoxShadow { x, y, w, h, radius, dx, dy, blur, spread, color } => {
+                b.push(3u8)
+                put_f32s(mut b, [x, y, w, h, radius, dx, dy, blur, spread])
+                b.push_u32_le(color)
+            },
+            .FillRect { x, y, w, h, radius, color } => { b.push(4u8); put_f32s(mut b, [x, y, w, h, radius]); b.push_u32_le(color) },
+            .FillLinearGradient { x, y, w, h, radius, angle_deg, stops } => {
+                b.push(5u8)
+                put_f32s(mut b, [x, y, w, h, radius, angle_deg])
+                put_stops(mut b, stops)
+            },
+            .StrokeRect { x, y, w, h, radius, border_width, color } => {
+                b.push(6u8)
+                put_f32s(mut b, [x, y, w, h, radius, border_width])
+                b.push_u32_le(color)
+            },
+            .TextRun { .. } => {},
+            .TextRunEx { x, y_baseline, font_size, letter_spacing, font_family, font_style, font_weight, color, stroke_color, stroke_width, stroke_first, shadow_blur, shadow_dx, shadow_dy, shadow_color, text } => {
+                b.push(7u8)
+                put_f32s(mut b, [x, y_baseline, font_size, letter_spacing])
+                b.push(font_family)
+                b.push(font_style)
+                b.push_u16_le(font_weight)
+                b.push_u32_le(color)
+                b.push_u32_le(stroke_color)
+                put_f32s(mut b, [stroke_width])
+                b.push(if stroke_first { 1u8 } else { 0u8 })
+                put_f32s(mut b, [shadow_blur, shadow_dx, shadow_dy])
+                b.push_u32_le(shadow_color)
+                b.push_u32_le(text.len().to_u32())
+                b.push_str(text)
+            },
+            .FillRadialGradient { x, y, w, h, radius, is_circle, cx0, cy0, r0, cx1, cy1, r1, stops } => {
+                b.push(8u8)
+                put_f32s(mut b, [x, y, w, h, radius])
+                b.push(if is_circle { 1u8 } else { 0u8 })
+                put_f32s(mut b, [cx0, cy0, r0, cx1, cy1, r1])
+                put_stops(mut b, stops)
+            },
+            .FillCircle { cx, cy, rx, ry, start_angle_deg, end_angle_deg, closed, color, shadow_blur, shadow_dx, shadow_dy, shadow_color } => {
+                b.push(9u8)
+                put_f32s(mut b, [cx, cy, rx, ry, start_angle_deg, end_angle_deg])
+                b.push(if closed { 1u8 } else { 0u8 })
+                b.push_u32_le(color)
+                put_f32s(mut b, [shadow_blur, shadow_dx, shadow_dy])
+                b.push_u32_le(shadow_color)
+            },
+            .StrokeCircle { cx, cy, rx, ry, start_angle_deg, end_angle_deg, closed, line_cap, line_width, color, dashes, shadow_blur, shadow_dx, shadow_dy, shadow_color } => {
+                b.push(10u8)
+                put_f32s(mut b, [cx, cy, rx, ry, start_angle_deg, end_angle_deg])
+                b.push(if closed { 1u8 } else { 0u8 })
+                b.push(line_cap)
+                put_f32s(mut b, [line_width])
+                b.push_u32_le(color)
+                put_f32s(mut b, [shadow_blur, shadow_dx, shadow_dy])
+                b.push_u32_le(shadow_color)
+                b.push(dashes.len().to_u8())
+                put_f32s(mut b, dashes)
+            },
+            .PathCmd { flags, line_cap, line_join, fill_color, stroke_color, line_width, arrow_size, shadow_blur, shadow_dx, shadow_dy, shadow_color, dashes, points } => {
+                b.push(11u8)
+                b.push(flags)
+                b.push(line_cap)
+                b.push(line_join)
+                b.push(dashes.len().to_u8())
+                b.push_u32_le(fill_color)
+                b.push_u32_le(stroke_color)
+                put_f32s(mut b, [line_width, arrow_size, shadow_blur, shadow_dx, shadow_dy])
+                b.push_u32_le(shadow_color)
+                b.push_u32_le((points.len() / 2u64).to_u32())
+                put_f32s(mut b, dashes)
+                put_f32s(mut b, points)
+            },
+            .PushClipRect { x, y, w, h, radius } => { b.push(12u8); put_f32s(mut b, [x, y, w, h, radius]) },
+            .PopClip => b.push(13u8),
+            .PushBlur { radius } => { b.push(14u8); put_f32s(mut b, [radius]) },
+            .PopBlur => b.push(15u8),
+        }
+        sizes.push(b.len() - start - 1u64)
+    }
+    b
+}
+
+/// All 15 tags, in tag order but for the pops, with a different value in every field.
+priv fn all_tags() -> DrawList {
+    let l = DrawList.new()
+    l.push(.PushLayer { opacity: 0.75, has_transform: true, cx: 100.0, cy: 90.0, m00: 1.1, m01: 0.2, m10: -0.2, m11: 1.2, tx: 3.0, ty: 4.0 })
+    l.push(shadow(10.0, 11.0, 60.0, 50.0, 6.0, 1.0, 2.0, 12.0, 3.0, 0x01020380u32))
+    l.push(fill(12.0, 13.0, 40.0, 30.0, 5.0, CORAL))
+    l.push(ramp(14.0, 15.0, 41.0, 31.0, 4.0, 33.0, [GradStop { pos: 0.0, color: RED }, GradStop { pos: 0.5, color: INK }, GradStop { pos: 1.0, color: WHITE }].to_vec()))
+    l.push(.StrokeRect { x: 16.0, y: 17.0, w: 42.0, h: 32.0, radius: 3.0, border_width: 2.0, color: WHITE })
+    l.push(.PopLayer)
+    l.push(.TextRunEx {
+        x: 20.0, y_baseline: 60.0, font_size: 24.0, letter_spacing: 1.5, font_family: 2u8, font_style: 1u8, font_weight: 500u16, color: WHITE,
+        stroke_color: INK, stroke_width: 8.0, stroke_first: true, shadow_blur: 9.0, shadow_dx: 1.0, shadow_dy: 2.0, shadow_color: CORAL, text: "\u{3b8} = 38\u{b0}, longer than inline",
+    })
+    l.push(.FillRadialGradient { x: 1.0, y: 2.0, w: 80.0, h: 70.0, radius: 7.0, is_circle: true, cx0: 30.0, cy0: 31.0, r0: 5.0, cx1: 32.0, cy1: 33.0, r1: 44.0, stops: [GradStop { pos: 0.1, color: RED }, GradStop { pos: 0.9, color: WHITE }].to_vec() })
+    l.push(.FillCircle { cx: 40.0, cy: 41.0, rx: 20.0, ry: 21.0, start_angle_deg: -90.0, end_angle_deg: 45.0, closed: true, color: CORAL, shadow_blur: 5.0, shadow_dx: 6.0, shadow_dy: 7.0, shadow_color: WHITE })
+    l.push(.StrokeCircle { cx: 42.0, cy: 43.0, rx: 22.0, ry: 23.0, start_angle_deg: 10.0, end_angle_deg: 200.0, closed: false, line_cap: 1u8, line_width: 3.0, color: RED, dashes: [6.0f32, 7.0f32, 8.0f32].to_vec(), shadow_blur: 4.0, shadow_dx: 5.0, shadow_dy: 6.0, shadow_color: INK })
+    l.push(.PathCmd { flags: PATH_STROKE_FIRST | PATH_END_ARROW, line_cap: 2u8, line_join: 1u8, fill_color: INK, stroke_color: CORAL, line_width: 4.0, arrow_size: 14.0, shadow_blur: 3.0, shadow_dx: 1.0, shadow_dy: 2.0, shadow_color: RED, dashes: [9.0f32, 4.0f32].to_vec(), points: [5.0f32, 6.0f32, 70.0f32, 20.0f32, 90.0f32, 80.0f32].to_vec() })
+    l.push(.PushClipRect { x: 5.0, y: 6.0, w: 70.0, h: 71.0, radius: 9.0 })
+    l.push(.PushBlur { radius: 2.5 })
+    l.push(fill(0.0, 0.0, 50.0, 50.0, 0.0, WHITE))
+    l.push(.PopBlur)
+    l.push(.PopClip)
+    l
+}
+
+test "DLR1 round trip covers all 15 tags" {
+    provide { std.sys.Host } {
+        let l = all_tags()
+        let sizes = Vec.new<u64>()
+        let bytes = encode_dlr1(l, mut sizes)
+        let seen = Set.new<u8>()
+        let at = 20u64
+        for n in sizes { let _ = seen.insert(bytes[at]); at = at + n + 1u64 }
+        assert seen.len() == 15u64
+        // Record sizes by hand from the contract's field lists: layer, shadow, rect, 3-stop ramp...
+        assert sizes[0] == 37u64 && sizes[1] == 40u64 && sizes[2] == 24u64 && sizes[3] == 49u64 && sizes[4] == 28u64 && sizes[5] == 0u64
+        assert sizes[7] == 62u64 && sizes[8] == 45u64 && sizes[9] == 63u64 && sizes[10] == 72u64 && sizes[11] == 20u64 && sizes[12] == 4u64
+
+        let got = decode_dlr1(bytes)?
+        assert got.cmds.len() == l.cmds.len()
+        let sizes2 = Vec.new<u64>()
+        assert encode_dlr1(got, mut sizes2) == bytes
+        assert got.cmds[6] is .TextRunEx { font_family: 2u8, font_style: 1u8, font_weight: 500u16, stroke_first: true, .. }
+        let size = dlr1_size(bytes)?
+        assert size.0 == 1920u32 && size.1 == 1080u32
+        // Both lists paint the same picture.
+        let r = full_setup()?
+        let a = paint(mut r, l, 120u32, 100u32, INK)
+        assert a.pixels == paint(mut r, got, 120u32, 100u32, INK).pixels
+        assert ink(a) > 100.0
+
+        // Decoding again into the same list reuses everything, even at another length.
+        decode_dlr1_into(bytes, mut got)?
+        let allocs = std.perf.heap_allocs()
+        for _ in 0u32..10u32 { decode_dlr1_into(bytes, mut got)? }
+        assert std.perf.heap_allocs() == allocs
+        let short = DrawList.new()
+        short.push(fill(1.0, 2.0, 3.0, 4.0, 5.0, RED))
+        let b2 = encode_dlr1(short, mut sizes2)
+        decode_dlr1_into(b2, mut got)?
+        assert got.cmds.len() == 1u64
+
+        // FNV-1a's published test vectors, and a changed bit.
+        assert hash_dlr1(b"") == 0xcbf29ce484222325u64
+        assert hash_dlr1(b"a") == 0xaf63dc4c8601ec8cu64
+        assert hash_dlr1(b"foobar") == 0x85944171f73967e8u64
+        let changed = bytes.clone()
+        changed[100] = changed[100] ^ 1u8
+        assert hash_dlr1(changed) != hash_dlr1(bytes)
+    }
+}
+
+priv fn rejects(b: [u8]) -> bool {
+    try { let _ = decode_dlr1(b)?; false } catch { std.Malformed { .. } => true }
+}
+
+test "DLR1 rejects damaged buffers" {
+    let sizes = Vec.new<u64>()
+    let bytes = encode_dlr1(all_tags(), mut sizes)
+    assert !rejects(bytes)
+    // Cut anywhere, it fails and doesn't trap.
+    for n in 0u64..bytes.len() { assert rejects(bytes[0..n]) }
+    let long = bytes.clone()
+    long.push(2u8)
+    assert rejects(long)
+    for at in [0u64, 4u64, 6u64, 20u64] {
+        let bad = bytes.clone()
+        bad[at] = 99u8
+        assert rejects(bad)
+    }
+    // Absurd counts fail before anything is allocated for them.
+    let huge = bytes[0..20].to_vec()
+    huge.put_u32_le(16u64, 1u32)
+    huge.push(11u8)
+    for _ in 0u32..36u32 { huge.push(0u8) }
+    huge.push_u32_le(0xffffffffu32)
+    assert rejects(huge)
+    // A failure leaves nothing half decoded.
+    let out = all_tags()
+    let failed = try { decode_dlr1_into(long, mut out)?; false } catch { std.Malformed { at } => at == bytes.len() }
+    assert failed
+    assert out.cmds.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gradients
+// ---------------------------------------------------------------------------------------------
+
+test "radial gradient: backdrop, rings, two circles, ellipse" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let c = one(mut r, backdrop(), 1920u32, 1080u32)
+        dump("backdrop", c)?
+        for y in 0u32..108u32 {
+            for x in 0u32..192u32 {
+                let dx = x.to_f64() * 10.0 + 0.5 - 960.0
+                let dy = y.to_f64() * 10.0 + 0.5 - 460.0
+                let t = std.f64.min(std.f64.sqrt(dx * dx + dy * dy) / 1150.0, 1.0)
+                let p = c.pixel(x * 10u32, y * 10u32)
+                assert close_to((p >> 24u32).to_f64(), 29.0 + (11.0 - 29.0) * t, 0.52)
+                assert close_to(((p >> 8u32) & 255u32).to_f64(), 71.0 + (38.0 - 71.0) * t, 0.52)
+                assert (p & 255u32) == 255u32
+            }
+        }
+        // Inside r0 the first colour, past r1 the last, also with the radii the other way round.
+        let bw = [GradStop { pos: 0.0, color: WHITE }, GradStop { pos: 0.5, color: RED }, GradStop { pos: 1.0, color: BLACK }]
+        for flip in [false, true] {
+            let (a, b) = if flip { (40.0f32, 10.0f32) } else { (10.0f32, 40.0f32) }
+            let d = one(mut r, .FillRadialGradient { x: 0.0, y: 0.0, w: 100.0, h: 100.0, radius: 0.0, is_circle: false, cx0: 50.0, cy0: 50.0, r0: a, cx1: 50.0, cy1: 50.0, r1: b, stops: bw.to_vec() }, 100u32, 100u32)
+            assert d.pixel(50u32, 50u32) == (if flip { BLACK } else { WHITE })
+            assert d.pixel(95u32, 50u32) == (if flip { WHITE } else { BLACK })
+            assert near((d.pixel(75u32, 50u32) >> 16u32) & 255u32, 0u32, 10u32)
+            assert red(d, 74u32, 50u32) > 245u32
+        }
+        // Circles that don't contain each other: a cone that leaves the rest unpainted.
+        let cone = one(mut r, .FillRadialGradient { x: 0.0, y: 0.0, w: 200.0, h: 100.0, radius: 0.0, is_circle: false, cx0: 50.0, cy0: 50.0, r0: 10.0, cx1: 150.0, cy1: 50.0, r1: 30.0, stops: [GradStop { pos: 0.0, color: RED }, GradStop { pos: 1.0, color: WHITE }].to_vec() }, 200u32, 100u32)
+        assert cone.pixel(50u32, 5u32) == BLACK
+        assert cone.pixel(35u32, 50u32) == RED
+        assert cone.pixel(190u32, 50u32) == WHITE
+        // On the axis the larger t wins: 100.5 = 50 + 100 t - (10 + 20 t).
+        assert near((cone.pixel(100u32, 50u32) >> 16u32) & 255u32, (60.5f32 / 80.0 * 255.0).to_u32(), 2u32)
+        // As a glow fading out in an ellipse; nothing outside it.
+        let glow = one(mut r, .FillRadialGradient { x: 10.0, y: 20.0, w: 80.0, h: 40.0, radius: 0.0, is_circle: true, cx0: 50.0, cy0: 40.0, r0: 0.0, cx1: 50.0, cy1: 40.0, r1: 1000.0, stops: [GradStop { pos: 0.0, color: WHITE }, GradStop { pos: 1.0, color: WHITE }].to_vec() }, 100u32, 80u32)
+        assert close_to(ink(glow), std.f64.PI * 800.0, 4.0)
+        assert red(glow, 12u32, 22u32) == 0u32
+        // Rounded corners, and unpremultiplied interpolation: half-way, half-transparent purple.
+        let fade = one(mut r, .FillRadialGradient { x: 0.0, y: 0.0, w: 101.0, h: 101.0, radius: 20.0, is_circle: false, cx0: 50.5, cy0: 50.5, r0: 0.0, cx1: 50.5, cy1: 50.5, r1: 50.0, stops: [GradStop { pos: 0.0, color: RED }, GradStop { pos: 1.0, color: 0x0000ff00u32 }].to_vec() }, 101u32, 101u32)
+        assert fade.pixel(0u32, 0u32) == BLACK
+        let mid = fade.pixel(75u32, 50u32)
+        assert near(mid >> 24u32, 64u32, 3u32) && near((mid >> 8u32) & 255u32, 64u32, 3u32)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Circles
+// ---------------------------------------------------------------------------------------------
+
+test "circles, pie slices, chords and rings have the right area" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let pi = std.f64.PI
+        assert close_to(ink(one(mut r, disc(50.3, 50.7, 40.0, 40.0, 0.0, 360.0, false, WHITE, 0.0, 0.0, 0u32), 100u32, 100u32)), pi * 1600.0, 3.0)
+        assert close_to(ink(one(mut r, disc(50.0, 50.0, 40.0, 20.0, 0.0, 360.0, false, WHITE, 0.0, 0.0, 0u32), 100u32, 100u32)), pi * 800.0, 3.0)
+        assert close_to(ink(one(mut r, disc(5.5, 5.5, 2.0, 2.0, 0.0, 360.0, false, WHITE, 0.0, 0.0, 0u32), 11u32, 11u32)), pi * 4.0, 0.3)
+        // Clockwise from +x: 0..90 is the lower right quarter.
+        let q = one(mut r, disc(50.0, 50.0, 40.0, 40.0, 0.0, 90.0, true, WHITE, 0.0, 0.0, 0u32), 100u32, 100u32)
+        assert close_to(ink(q), pi * 400.0, 2.0)
+        assert red(q, 60u32, 60u32) == 255u32
+        assert red(q, 40u32, 60u32) == 0u32 && red(q, 60u32, 40u32) == 0u32
+        // The chord leaves out the triangle at the centre; a negative sweep wraps, as in canvas.
+        assert close_to(ink(one(mut r, disc(50.0, 50.0, 40.0, 40.0, 0.0, 90.0, false, WHITE, 0.0, 0.0, 0u32), 100u32, 100u32)), pi * 400.0 - 800.0, 2.0)
+        assert close_to(ink(one(mut r, disc(50.0, 50.0, 40.0, 40.0, 0.0, -90.0, true, WHITE, 0.0, 0.0, 0u32), 100u32, 100u32)), pi * 1200.0, 3.0)
+        assert ink(one(mut r, disc(50.0, 50.0, 40.0, 40.0, 30.0, 30.0, true, WHITE, 0.0, 0.0, 0u32), 100u32, 100u32)) == 0.0
+
+        // Full ring: area 2 pi r w, evenly covered even where the pen is as wide as the radius.
+        assert close_to(ink(one(mut r, ring(50.0, 50.0, 30.0, 0.0, 360.0, false, 0u8, 6.0, WHITE, []), 100u32, 100u32)), 2.0 * pi * 180.0, 3.0)
+        assert close_to(ink(one(mut r, ring(20.0, 20.0, 8.0, 0.0, 360.0, false, 0u8, 12.0, WHITE, []), 40u32, 40u32)), pi * (196.0 - 4.0), 3.0)
+        // Open arc with each cap, and a closed slice through the centre.
+        let arc = pi * 30.0 * 6.0
+        assert close_to(ink(one(mut r, ring(50.0, 50.0, 30.0, 0.0, 180.0, false, 0u8, 6.0, WHITE, []), 100u32, 100u32)), arc, 2.0)
+        assert close_to(ink(one(mut r, ring(50.0, 50.0, 30.0, 0.0, 180.0, false, 1u8, 6.0, WHITE, []), 100u32, 100u32)), arc + pi * 9.0, 2.0)
+        assert close_to(ink(one(mut r, ring(50.0, 50.0, 30.0, 0.0, 180.0, false, 2u8, 6.0, WHITE, []), 100u32, 100u32)), arc + 36.0, 2.0)
+        let slice = one(mut r, ring(50.0, 50.0, 30.0, 0.0, 90.0, true, 0u8, 4.0, WHITE, []), 100u32, 100u32)
+        assert red(slice, 65u32, 50u32) == 255u32 && red(slice, 50u32, 65u32) == 255u32 && red(slice, 62u32, 62u32) == 0u32
+        // Dashes: half the ring, in 12 pieces of 15 degrees.
+        let on = (2.0 * std.f64.PI * 30.0 / 24.0).to_f32()
+        let dashed = one(mut r, ring(50.0, 50.0, 30.0, 0.0, 360.0, false, 0u8, 6.0, WHITE, [on, on]), 100u32, 100u32)
+        dump("dashed_ring", dashed)?
+        assert close_to(ink(dashed), pi * 180.0, 3.0)
+        assert red(dashed, 79u32, 53u32) == 255u32
+        assert red(dashed, 79u32, 46u32) == 0u32
+    }
+}
+
+test "glow: the canvas shadow of a shape" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        // Cast clear of the disc: all the ink arrives, softly, around the offset centre.
+        for blur in [0.0f32, 6.0f32, 24.0f32, 60.0f32] {
+            let c = one(mut r, disc(150.0, -200.0, 40.0, 40.0, 0.0, 360.0, false, WHITE, blur, 350.0, WHITE), 300u32, 300u32)
+            assert close_to(ink(c), std.f64.PI * 1600.0, 40.0)
+            assert near(red(c, 120u32, 150u32), red(c, 179u32, 150u32), 1u32)
+            assert near(red(c, 150u32, 120u32), red(c, 150u32, 179u32), 1u32)
+        }
+        // Across a long straight edge it is the integral of a Gaussian with sigma = blur / 2.
+        for blur in [8.0f32, 20.0f32, 50.0f32] {
+            // The colour of a shadow already has the shape's alpha in it, so it isn't faded again.
+            let c = one(mut r, .FillCircle { cx: -100000.0, cy: 200.0, rx: 100200.0, ry: 100200.0, start_angle_deg: 0.0, end_angle_deg: 360.0, closed: false, color: 0x00000001u32, shadow_blur: blur, shadow_dx: 0.0, shadow_dy: 0.0, shadow_color: WHITE }, 400u32, 400u32)
+            for x in 100u32..300u32 {
+                let d = (x.to_f64() + 0.5 - 200.0) / (blur.to_f64() * 0.5)
+                assert close_to(red(c, x, 200u32).to_f64(), 0.5 * std.f64.erfc(d / std.f64.sqrt(2.0)) * 255.0, 4.5)
+            }
+            let l = DrawList.new()
+            l.push(.PushBlur { radius: blur * 0.5 })
+            l.push(fill(-1000.0, -1000.0, 1200.0, 3000.0, 0.0, WHITE))
+            l.push(.PopBlur)
+            let b = paint(mut r, l, 400u32, 400u32, BLACK)
+            for x in 100u32..300u32 {
+                let d = (x.to_f64() + 0.5 - 200.0) / (blur.to_f64() * 0.5)
+                assert close_to(red(b, x, 200u32).to_f64(), 0.5 * std.f64.erfc(d / std.f64.sqrt(2.0)) * 255.0, 3.5)
+            }
+        }
+        // Sigma moves smoothly: no jump between neighbouring frames of a pulsing glow.
+        let last = 0.0f64
+        for i in 0u32..60u32 {
+            let c = one(mut r, disc(60.0, 60.0, 20.0, 20.0, 0.0, 360.0, false, WHITE, 12.0 + i.to_f32() * 0.4, 0.0, WHITE), 120u32, 120u32)
+            let v = red(c, 60u32, 90u32).to_f64()
+            if i > 0u32 { assert std.f64.abs(v - last) <= 3.0 }
+            last = v
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------------------------
+
+test "path strokes: caps, joins, dashes" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let line = [20.0f32, 50.0f32, 80.0f32, 50.0f32]
+        let slant = [20.0f32, 20.0f32, 68.0f32, 56.0f32]
+        for cap in [0u8, 1u8, 2u8] {
+            let extra = if cap == 0u8 { 0.0 } else if cap == 1u8 { std.f64.PI * 25.0 } else { 100.0 }
+            assert close_to(ink(one(mut r, path(.{ width: 10.0, cap }, [], line), 100u32, 100u32)), 600.0 + extra, 1.0)
+            assert close_to(ink(one(mut r, path(.{ width: 10.0, cap }, [], slant), 100u32, 100u32)), 600.0 + extra, 1.0)
+        }
+        // A right angle: 100 for the square corner, a quarter disc, or a triangle.
+        let corner = [20.0f32, 20.0f32, 70.0f32, 20.0f32, 70.0f32, 70.0f32]
+        for join in [0u8, 1u8, 2u8] {
+            let c = one(mut r, path(.{ width: 20.0, join }, [], corner), 100u32, 100u32)
+            let tip = if join == 0u8 { 100.0 } else if join == 1u8 { std.f64.PI * 25.0 } else { 50.0 }
+            assert close_to(ink(c), 2000.0 - 100.0 + tip, 2.0)
+            assert red(c, 78u32, 11u32) == (if join == 0u8 { 255u32 } else { 0u32 })
+        }
+        // Too sharp for a miter.
+        let spike = one(mut r, path(.{ width: 4.0 }, [], [10.0f32, 20.0f32, 60.0f32, 21.0f32, 10.0f32, 22.0f32]), 100u32, 40u32)
+        assert red(spike, 64u32, 21u32) == 0u32
+        // Dashes run on around corners; round caps fill dots of no length.
+        assert close_to(ink(one(mut r, path(.{ width: 4.0, join: 2u8 }, [10.0f32, 5.0f32], [10.0f32, 10.0f32, 85.0f32, 10.0f32]), 100u32, 100u32)), 200.0, 1.0)
+        assert close_to(ink(one(mut r, path(.{ width: 8.0, cap: 1u8 }, [0.0f32, 15.0f32], [10.0f32, 10.0f32, 80.0f32, 10.0f32]), 100u32, 100u32)), std.f64.PI * 16.0 * 5.0, 2.0)
+        // An odd pattern alternates: 10 on, 10 off, 10 on.
+        let odd = one(mut r, path(.{ width: 4.0 }, [10.0f32], [0.0f32, 10.0f32, 30.0f32, 10.0f32]), 40u32, 20u32)
+        assert red(odd, 5u32, 10u32) == 255u32 && red(odd, 15u32, 10u32) == 0u32 && red(odd, 25u32, 10u32) == 255u32
+        // Bad input draws nothing or something finite, but never traps.
+        let nan = std.f32.NAN
+        let _ = one(mut r, path(.{ width: 4.0, flags: 15u8, arrow: 9.0, blur: nan, glow: WHITE }, [nan], [nan, 1.0f32, 5.0f32, std.f32.INFINITY, 3.0f32]), 20u32, 20u32)
+        let _ = one(mut r, path(.{ width: 1.0e30, flags: 12u8, arrow: 1.0e30, fill: RED, blur: 1.0e9, glow: WHITE }, [0.0f32, 0.0f32], [-1.0e30f32, 1.0f32, 1.0e30f32, 5.0f32, 3.0f32, 9.0f32]), 20u32, 20u32)
+        let _ = one(mut r, disc(nan, 5.0, 4.0, 1.0e20, 0.0, nan, true, WHITE, 5.0, 0.0, WHITE), 20u32, 20u32)
+        let _ = one(mut r, ring(5.0, 5.0, 0.0, 0.0, 90.0, true, 1u8, 3.0, WHITE, []), 20u32, 20u32)
+        assert ink(one(mut r, path(.{ width: 4.0, flags: 12u8, arrow: 9.0 }, [], [5.0f32, 5.0f32]), 20u32, 20u32)) == 0.0
+    }
+}
+
+test "arrows end exactly at the tip" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        // Length 100, arrow 20: a stem of 80 between the heads' halves, heads 20 long and 40 wide.
+        for cap in [0u8, 1u8, 2u8] {
+            let c = one(mut r, path(.{ width: 6.0, arrow: 20.0, cap, flags: PATH_START_ARROW | PATH_END_ARROW }, [], [10.0f32, 50.0f32, 110.0f32, 50.0f32]), 120u32, 100u32)
+            if cap == 1u8 { dump("arrow", c)? }
+            assert close_to(ink(c), 2.0 * 400.0 + 60.0 * 6.0, 2.0)
+            for y in 0u32..100u32 { assert red(c, 9u32, y) == 0u32 && red(c, 110u32, y) == 0u32 }
+            assert red(c, 108u32, 50u32) > 100u32
+            assert red(c, 91u32, 33u32) > 200u32 && red(c, 88u32, 40u32) == 0u32
+        }
+        // Heads never take more than the line has, and follow the tangent.
+        let short = one(mut r, path(.{ width: 2.0, arrow: 50.0, flags: PATH_END_ARROW }, [], [50.0f32, 10.0f32, 50.0f32, 30.0f32]), 100u32, 60u32)
+        assert close_to(ink(short), 100.0 + 20.0, 2.0)
+        for x in 0u32..100u32 { assert red(short, x, 30u32) == 0u32 }
+        // A thick line is cut further back instead of showing beside the tip.
+        let thick = one(mut r, path(.{ width: 18.0, arrow: 16.0, cap: 1u8, flags: PATH_END_ARROW }, [], [10.0f32, 50.0f32, 90.0f32, 50.0f32]), 100u32, 100u32)
+        assert red(thick, 86u32, 43u32) == 0u32
+        // Dashed with an arrow: the head stays whole.
+        let dashed = one(mut r, path(.{ width: 4.0, arrow: 16.0, flags: PATH_END_ARROW, blur: 14.0, glow: CORAL }, [12.0f32, 8.0f32], [10.0f32, 90.0f32, 60.0f32, 60.0f32, 150.0f32, 20.0f32]), 160u32, 100u32)
+        dump("dashed_arrow", dashed)?
+        assert red(dashed, 140u32, 24u32) == 255u32
+    }
+}
+
+test "filled map pin with outline" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let area = 0.0f64
+        let p = pin(100.0, 80.0, 50.0)
+        let n = p.len() / 2u64
+        for i in 0u64..n {
+            let j = (i + 1u64) % n
+            area = area + p[i * 2u64].to_f64() * p[j * 2u64 + 1u64].to_f64() - p[j * 2u64].to_f64() * p[i * 2u64 + 1u64].to_f64()
+        }
+        let c = one(mut r, path(.{ flags: PATH_CLOSED, fill: WHITE, stroke: 0u32 }, [], p), 200u32, 200u32)
+        assert close_to(ink(c), std.f64.abs(area) * 0.5, 2.0)
+        assert red(c, 100u32, 160u32) == 255u32 && red(c, 60u32, 150u32) == 0u32
+        // Stroke first keeps the whole fill; stroke last covers its rim.
+        let first = one(mut r, path(.{ flags: PATH_CLOSED | PATH_STROKE_FIRST, fill: WHITE, stroke: 0x000080ffu32, width: 12.0, join: 1u8 }, [], p), 200u32, 200u32)
+        let after = one(mut r, path(.{ flags: PATH_CLOSED, fill: WHITE, stroke: 0x000080ffu32, width: 12.0, join: 1u8 }, [], p), 200u32, 200u32)
+        dump("pin", after)?
+        assert red(first, 100u32, 33u32) == 255u32 && red(after, 100u32, 33u32) == 0u32
+        assert ((after.pixel(100u32, 26u32) >> 8u32) & 255u32) == 128u32
+        // Overlapping turns are filled once (non-zero), and holes are not made.
+        let star = Vec.new<f32>()
+        for i in 0u32..5u32 {
+            let (s, k) = std.f32.sin_cos(i.to_f32() * 144.0 * std.f32.PI / 180.0)
+            star.push(50.0 + 45.0 * s)
+            star.push(50.0 - 45.0 * k)
+        }
+        assert red(one(mut r, path(.{ flags: PATH_CLOSED, fill: WHITE, stroke: 0u32 }, [], star), 100u32, 100u32), 50u32, 50u32) == 255u32
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+
+test "font registry: families, italics, closest weights" {
+    provide { std.sys.Host } {
+        let a = full_atlas()?
+        for w in [100u16, 400u16, 499u16, 500u16, 600u16, 699u16, 700u16, 900u16] { assert a.find_face(0u8, w, false) == face_index(w) }
+        assert a.find_face(1u8, 400u16, false) == 3u64 && a.find_face(1u8, 500u16, false) == 4u64 && a.find_face(1u8, 800u16, false) == 6u64
+        assert a.find_face(2u8, 700u16, false) == 7u64 && a.find_face(2u8, 700u16, true) == 8u64
+        // No italic mono: upright mono. No such family: sans.
+        assert a.find_face(1u8, 600u16, true) == 5u64
+        assert a.find_face(9u8, 600u16, true) == 1u64
+        // Monospace is; spacing counts every character.
+        let i = a.measure_face("iiii", 20.0, 0.0, 3u64)
+        assert std.f32.abs(i - a.measure_face("MMMM", 20.0, 0.0, 3u64)) < 0.001
+        assert std.f32.abs(i - 48.0) < 0.1
+        assert std.f32.abs(a.measure_face("iiii", 20.0, 3.0, 3u64) - i - 12.0) < 0.001
+        assert a.measure("Hello", 32.0, 600u16) == a.measure_face("Hello", 32.0, 0.0, 1u64)
+        // Registering again replaces; rubbish is refused.
+        a.add_face(1u8, 400u16, false, std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?)?
+        assert a.find_face(1u8, 400u16, false) == 9u64
+        let refused = try { a.add_face(1u8, 400u16, false, b"not a font")?; false } catch { std.Malformed { .. } => true }
+        assert refused
+    }
+}
+
+test "variable font: weight, optical size, characters it lacks" {
+    provide { std.sys.Host } {
+        let a = full_atlas()?
+        let file = std.sys.Fs.read("assets/fonts/InterVariable.ttf")?
+        for w in [400u16, 600u16] { a.add_face(3u8, w, false, file)? }
+        // The width fontTools gives for the instance at opsz 26, wght 600; nothing in it kerns.
+        let semibold = a.find_face(3u8, 600u16, false)
+        assert std.f32.abs(a.measure_face("banana bread", 26.0, 0.0, semibold) - 165.0) < 0.3
+        // Heavier is wider, and small text is set wider than large text.
+        let regular = a.find_face(3u8, 400u16, false)
+        assert a.measure_face("server crash", 26.0, 0.0, regular) < a.measure_face("server crash", 26.0, 0.0, semibold)
+        assert a.measure_face("server crash", 14.0, 0.0, semibold) / 14.0 > a.measure_face("server crash", 32.0, 0.0, semibold) / 32.0 + 0.2
+        let r = Rasterizer.new(move a)
+        let thin = ink(one(mut r, text_ex(10.0, 60.0, .{ size: 48.0, family: 3u8, weight: 400u16 }, "Hello"), 200u32, 90u32))
+        let thick = ink(one(mut r, text_ex(10.0, 60.0, .{ size: 48.0, family: 3u8, weight: 600u16 }, "Hello"), 200u32, 90u32))
+        assert thin > 1000.0 && thick > thin * 1.15
+        // STIX has no precomposed U+2260: it is an equals sign with a slash through it.
+        let equals = one(mut r, text_ex(10.0, 60.0, .{ size: 48.0, family: 2u8 }, "="), 60u32, 90u32)
+        let unequal = one(mut r, text_ex(10.0, 60.0, .{ size: 48.0, family: 2u8 }, "\u{2260}"), 60u32, 90u32)
+        assert ink(unequal) > ink(equals) * 1.1
+    }
+}
+
+test "TextRunEx: families, outline, spacing, glow, caching" {
+    provide { std.sys.Host } {
+        let r = full_setup()?
+        // Without extras it is a TextRun.
+        let plain = one(mut r, text(10.0, 60.0, 48.0, 600u16, WHITE, "Hello"), 200u32, 90u32)
+        assert plain.pixels == one(mut r, text_ex(10.0, 60.0, .{ size: 48.0, weight: 600u16 }, "Hello"), 200u32, 90u32).pixels
+        // Every family draws, and differently.
+        let l = DrawList.new()
+        l.push(text_ex(20.0, 70.0, .{ size: 56.0, family: 1u8, weight: 500u16, fill: CORAL, stroke: INK, width: 8.0 }, "= 38\u{b0} {fi}"))
+        l.push(text_ex(20.0, 150.0, .{ size: 63.0, family: 2u8, style: 1u8, fill: WHITE, stroke: INK, width: 8.0, blur: 20.0, glow: CORAL }, "\u{3b8} math f(x)"))
+        l.push(text_ex(20.0, 230.0, .{ size: 63.0, family: 2u8, fill: 0u32, stroke: 0xffffff80u32, width: 3.0, spacing: 4.0 }, "outline"))
+        let c = paint(mut r, l, 420u32, 260u32, 0x4fd1c5ffu32)
+        dump("text_ex", c)?
+        let up = one(mut r, text_ex(10.0, 60.0, .{ size: 48.0, family: 2u8 }, "f"), 60u32, 90u32)
+        let slanted = one(mut r, text_ex(10.0, 60.0, .{ size: 48.0, family: 2u8, style: 1u8 }, "f"), 60u32, 90u32)
+        assert ink(up) > 50.0 && ink(slanted) > 50.0 && up.pixels != slanted.pixels
+
+        // A full stop with an 8 px round-joined outline grows 4 px on every side. The dot is drawn
+        // over it when the outline goes first and is covered from both sides when it goes last.
+        let t = Type { size: 100.0, weight: 800u16, fill: RED, stroke: WHITE, width: 8.0 }
+        let bare = one(mut r, text_ex(20.0, 60.0, .{ size: 100.0, weight: 800u16 }, "."), 80u32, 80u32)
+        let first = one(mut r, text_ex(20.0, 60.0, t, "."), 80u32, 80u32)
+        let last = one(mut r, text_ex(20.0, 60.0, Type { first: false, ..t }, "."), 80u32, 80u32)
+        let extent = 80u32
+        let grown = 80u32
+        let green_first = 0u32
+        let green_last = 0u32
+        for y in 0u32..80u32 {
+            for x in 0u32..80u32 {
+                if red(bare, x, y) > 127u32 { extent = std.num.min(extent, x) }
+                if red(first, x, y) > 127u32 { grown = std.num.min(grown, x) }
+                if ((first.pixel(x, y) >> 16u32) & 255u32) > 127u32 { green_first = green_first + 1u32 }
+                if ((last.pixel(x, y) >> 16u32) & 255u32) > 127u32 { green_last = green_last + 1u32 }
+            }
+        }
+        // (Letters themselves are thickened by a fraction of a pixel; outlines aren't.)
+        assert near(extent - grown, 4u32, 1u32)
+        assert green_last.to_f32() > green_first.to_f32() * 1.5
+
+        // Letter spacing moves the second letter by exactly that much.
+        let tight = one(mut r, text_ex(10.0, 60.0, .{ size: 40.0 }, "ll"), 100u32, 80u32)
+        let loose = one(mut r, text_ex(10.0, 60.0, .{ size: 40.0, spacing: 25.0 }, "ll"), 100u32, 80u32)
+        let last_tight = 0u32
+        let last_loose = 0u32
+        for x in 0u32..100u32 {
+            if red(tight, x, 45u32) > 127u32 { last_tight = x }
+            if red(loose, x, 45u32) > 127u32 { last_loose = x }
+        }
+        assert last_loose - last_tight == 25u32
+        // See-through outlines don't add up where letters meet.
+        let faint = one(mut r, text_ex(10.0, 60.0, .{ size: 40.0, fill: 0u32, stroke: 0xffffff80u32, width: 20.0 }, "lll"), 100u32, 80u32)
+        for y in 0u32..80u32 { for x in 0u32..100u32 { assert red(faint, x, y) <= 129u32 } }
+
+        // Warm frames rasterize nothing.
+        let before = r.atlas.rasterized()
+        let _ = paint(mut r, l, 420u32, 260u32, BLACK)
+        assert r.atlas.rasterized() == before
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clips and blurs
+// ---------------------------------------------------------------------------------------------
+
+test "clips: sharp, rounded, nested, inside layers" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let l = DrawList.new()
+        l.push(.PushClipRect { x: 10.0, y: 10.0, w: 50.0, h: 40.0, radius: 0.0 })
+        l.push(.PushClipRect { x: 30.0, y: 0.0, w: 50.0, h: 100.0, radius: 0.0 })
+        l.push(fill(0.0, 0.0, 100.0, 100.0, 0.0, WHITE))
+        l.push(text(0.0, 40.0, 60.0, 800u16, RED, "MMM"))
+        l.push(shadow(35.0, 15.0, 5.0, 5.0, 0.0, 0.0, 0.0, 30.0, 0.0, RED))
+        l.push(ramp(-10.0, 0.0, 60.0, 100.0, 9.0, 45.0, [GradStop { pos: 0.0, color: RED }, GradStop { pos: 1.0, color: WHITE }].to_vec()))
+        l.push(.StrokeRect { x: 5.0, y: 5.0, w: 90.0, h: 90.0, radius: 9.0, border_width: 20.0, color: WHITE })
+        l.push(disc(45.0, 30.0, 50.0, 50.0, 0.0, 360.0, false, WHITE, 30.0, 0.0, WHITE))
+        l.push(path(.{ width: 30.0 }, [], [0.0f32, 0.0f32, 100.0f32, 100.0f32]))
+        l.push(backdrop())
+        l.push(turned(1.0, 50.0, 50.0, 2.0, 30.0, 0.0))
+        l.push(fill(0.0, 0.0, 100.0, 100.0, 0.0, WHITE))
+        l.push(.PopLayer)
+        l.push(group(0.5))
+        l.push(fill(0.0, 0.0, 100.0, 100.0, 0.0, WHITE))
+        l.push(.PopLayer)
+        l.push(.PopClip)
+        l.push(fill(10.0, 10.0, 5.0, 5.0, 0.0, WHITE))
+        l.push(fill(0.0, 0.0, 5.0, 5.0, 0.0, WHITE))
+        l.push(.PopClip)
+        l.push(fill(90.0, 90.0, 5.0, 5.0, 0.0, WHITE))
+        let c = paint(mut r, l, 100u32, 100u32, BLACK)
+        for y in 0u32..100u32 {
+            for x in 0u32..100u32 {
+                let inner = x >= 30u32 && x < 60u32 && y >= 10u32 && y < 50u32
+                let outer = x >= 10u32 && x < 15u32 && y >= 10u32 && y < 15u32
+                let free = x >= 90u32 && x < 95u32 && y >= 90u32 && y < 95u32
+                assert (c.pixel(x, y) != BLACK) == (inner || outer || free)
+            }
+        }
+        // Rounded and fractional clips are as smooth as the shapes themselves.
+        for frac in [0.0f32, 0.4f32] {
+            let l2 = DrawList.new()
+            l2.push(.PushClipRect { x: 10.0 + frac, y: 10.0 + frac, w: 60.0, h: 50.0, radius: 15.0 })
+            l2.push(fill(-50.0, -50.0, 300.0, 300.0, 0.0, WHITE))
+            l2.push(.PopClip)
+            let clipped = paint(mut r, l2, 90u32, 80u32, BLACK)
+            assert clipped.pixels == one(mut r, fill(10.0 + frac, 10.0 + frac, 60.0, 50.0, 15.0, WHITE), 90u32, 80u32).pixels
+        }
+        // Rounded inside rounded, under a translated layer.
+        let l3 = DrawList.new()
+        l3.push(moved(1.0, 20.0, 0.0))
+        l3.push(.PushClipRect { x: 0.0, y: 0.0, w: 40.0, h: 40.0, radius: 20.0 })
+        l3.push(.PushClipRect { x: 20.0, y: 0.0, w: 40.0, h: 40.0, radius: 20.0 })
+        l3.push(fill(0.0, 0.0, 100.0, 100.0, 0.0, WHITE))
+        l3.push(.PopClip)
+        l3.push(.PopClip)
+        l3.push(.PopLayer)
+        // The lens of two circles of radius 20 whose centres are 20 apart.
+        let lens = 2.0 * 400.0 * std.f64.acos(0.5) - 10.0 * std.f64.sqrt(1200.0)
+        let c3 = paint(mut r, l3, 100u32, 50u32, BLACK)
+        assert close_to(ink(c3), lens, 6.0)
+        assert red(c3, 50u32, 20u32) == 255u32
+        // Pops that match nothing and pushes left open are tolerated.
+        let l4 = DrawList.new()
+        l4.push(.PopClip)
+        l4.push(.PopBlur)
+        l4.push(group(0.5))
+        l4.push(.PushClipRect { x: 0.0, y: 0.0, w: 5.0, h: 5.0, radius: 0.0 })
+        l4.push(.PopBlur)
+        l4.push(fill(0.0, 0.0, 9.0, 9.0, 0.0, WHITE))
+        l4.push(.PopLayer)
+        l4.push(fill(6.0, 6.0, 2.0, 2.0, 0.0, WHITE))
+        let c4 = paint(mut r, l4, 9u32, 9u32, BLACK)
+        assert near(red(c4, 2u32, 2u32), 128u32, 1u32)
+        assert red(c4, 6u32, 6u32) == 255u32 && red(c4, 5u32, 2u32) == 0u32
+    }
+}
+
+test "blur layers" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        for radius in [0.6f32, 2.0f32, 5.0f32, 12.0f32] {
+            let l = DrawList.new()
+            l.push(.PushBlur { radius })
+            l.push(fill(80.0, 80.0, 40.0, 40.0, 8.0, WHITE))
+            l.push(.PopBlur)
+            l.push(fill(0.0, 0.0, 2.0, 2.0, 0.0, RED))
+            let c = paint(mut r, l, 200u32, 200u32, BLACK)
+            // Ink is spread, not lost, and evenly.
+            assert close_to(ink(c), 1600.0 - (4.0 - std.f64.PI) * 64.0 + 4.0, 12.0)
+            assert near(red(c, 79u32, 100u32), red(c, 120u32, 100u32), 1u32)
+            assert near(red(c, 100u32, 79u32), red(c, 79u32, 100u32), 1u32)
+            assert red(c, 79u32, 100u32) > 30u32
+            assert c.pixel(0u32, 0u32) == RED
+            // Grey stays grey: channels move together.
+            for x in 60u32..140u32 { let p = c.pixel(x, 85u32); assert (p >> 24u32) == ((p >> 8u32) & 255u32) }
+        }
+        // Nothing to blur by: painted as is. And clipped output still blurs what lies outside.
+        let sharp = DrawList.new()
+        sharp.push(.PushBlur { radius: 0.0 })
+        sharp.push(fill(5.0, 5.0, 10.0, 10.0, 0.0, WHITE))
+        sharp.push(.PopBlur)
+        assert ink(paint(mut r, sharp, 30u32, 30u32, BLACK)) == 100.0
+        let open = DrawList.new()
+        open.push(.PushBlur { radius: 6.0 })
+        open.push(fill(20.0, 0.0, 40.0, 80.0, 0.0, WHITE))
+        open.push(.PopBlur)
+        let whole = paint(mut r, open, 80u32, 80u32, BLACK)
+        let cut = DrawList.new()
+        cut.push(.PushClipRect { x: 0.0, y: 0.0, w: 20.0, h: 80.0, radius: 0.0 })
+        for c in open.cmds { cut.push(c.clone()) }
+        cut.push(.PopClip)
+        let part = paint(mut r, cut, 80u32, 80u32, BLACK)
+        for x in 0u32..20u32 { assert near(red(part, x, 40u32), red(whole, x, 40u32), 1u32) }
+        assert red(part, 20u32, 40u32) == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Speed
+// ---------------------------------------------------------------------------------------------
+
+/// A busy Motion Canvas vector scene. `t` moves things, so that glows and paths can't all come from the cache.
+priv fn scene(t: f32) -> DrawList {
+    let l = DrawList.new()
+    l.push(backdrop())
+    for i in 0u32..24u32 {
+        let x = 80.0 + i.to_f32() * 76.0
+        l.push(path(.{ width: 1.5, stroke: 0x34407affu32 }, [], [x, 60.0f32, x, 1020.0f32]))
+    }
+    for i in 0u32..12u32 {
+        let y = 80.0 + i.to_f32() * 80.0
+        l.push(path(.{ width: 1.5, stroke: 0x34407affu32 }, [], [80.0f32, y, 1840.0f32, y]))
+    }
+    l.push(path(.{ width: 3.0, arrow: 12.0, stroke: 0xb9c3e6ffu32, flags: PATH_END_ARROW }, [], [120.0f32, 960.0f32, 1800.0f32, 960.0f32]))
+    l.push(path(.{ width: 3.0, arrow: 12.0, stroke: 0xb9c3e6ffu32, flags: PATH_END_ARROW }, [], [120.0f32, 960.0f32, 120.0f32, 80.0f32]))
+    for i in 0u32..4u32 {
+        let (s, c) = std.f32.sin_cos(0.3 + i.to_f32() * 0.28 + t * 0.01)
+        let color = [CORAL, 0xffc857ffu32, 0x4fd1c5ffu32, WHITE][i.to_u64()]
+        l.push(path(.{ width: 7.0, arrow: 22.0, cap: 1u8, stroke: color, flags: PATH_END_ARROW, blur: 24.0, glow: color }, [], [120.0f32, 960.0f32, 120.0 + 900.0 * c, 960.0 - 800.0 * s]))
+        l.push(path(.{ width: 3.0, stroke: color }, [10.0f32, 8.0f32], [120.0 + 900.0 * c, 960.0 - 800.0 * s, 120.0 + 900.0 * c, 960.0f32]))
+        l.push(text_ex(140.0 + 900.0 * c, 940.0 - 800.0 * s, .{ size: 31.0, family: 2u8, style: 1u8, fill: color, stroke: INK, width: 8.0 }, "\u{3b8}"))
+        l.push(text_ex(170.0 + 900.0 * c, 940.0 - 800.0 * s, .{ size: 26.0, family: 1u8, weight: 500u16, fill: color, stroke: INK, width: 8.0 }, "= 38\u{b0}"))
+    }
+    l.push(disc(1400.0, 420.0, 180.0, 180.0, -90.0, 40.0 + t, true, 0x4fd1c580u32, 20.0, 0.0, 0x4fd1c5ffu32))
+    l.push(ring(1400.0, 420.0, 200.0, 0.0, 360.0, false, 0u8, 4.0, 0xb9c3e6ffu32, [14.0f32, 10.0f32]))
+    for i in 0u32..40u32 { l.push(disc(1100.0 + (i % 8u32).to_f32() * 40.0, 700.0 + (i / 8u32).to_f32() * 40.0, 9.0, 9.0, 0.0, 360.0, false, CORAL, 0.0, 0.0, 0u32)) }
+    l.push(path(.{ flags: PATH_CLOSED, fill: CORAL, stroke: WHITE, width: 4.0, join: 1u8, blur: 18.0, glow: CORAL }, [], pin(1650.0, 700.0 + t, 60.0)))
+    l.push(.PushClipRect { x: 1200.0, y: 100.0, w: 500.0, h: 120.0, radius: 24.0 })
+    l.push(fill(1200.0, 100.0, 500.0, 120.0, 0.0, 0x1c2550ffu32))
+    l.push(text_ex(1230.0 - t, 175.0, .{ size: 40.0, family: 1u8, weight: 600u16 }, "clip(words) -> [0.2, 0.7]"))
+    l.push(.PopClip)
+    l.push(.PushBlur { radius: 6.0 })
+    l.push(fill(1250.0, 860.0, 300.0, 60.0, 30.0, 0x1c2550ffu32))
+    l.push(text_ex(1290.0, 900.0, .{ size: 32.0, weight: 600u16 }, "out of focus"))
+    l.push(.PopBlur)
+    l.push(text_ex(130.0, 60.0, .{ size: 44.0, weight: 800u16, blur: 16.0, glow: 0x4fd1c5ffu32 }, "Words become vectors"))
+    l
+}
+
+test "1080p vector frame time and steady-state allocations" {
+    provide { std.sys.Host } {
+        let r = full_setup()?
+        let c = Canvas.new(1920u32, 1080u32)
+        // The same frame over and over, then one that moves (its glows are blurred anew each time).
+        let frames = Vec.new<DrawList>()
+        for i in 0u32..100u32 { frames.push(scene(i.to_f32())) }
+        let t0 = std.perf.now_ns()
+        r.render(frames[0], mut c)
+        let cold = std.perf.now_ns() - t0
+        dump("scene", c)?
+        for _ in 0u32..3u32 { r.render(frames[0], mut c) }
+        let still = std.u64.MAX
+        let allocs = std.perf.heap_allocs()
+        for _ in 0u32..20u32 {
+            let t = std.perf.now_ns()
+            r.render(frames[0], mut c)
+            still = std.num.min(still, std.perf.now_ns() - t)
+        }
+        let still_allocs = std.perf.heap_allocs() - allocs
+        // Enough rounds to fill the glow cache, so its entries are being recycled.
+        for i in 1u64..80u64 { r.render(frames[i], mut c) }
+        let moving = std.u64.MAX
+        let total = 0u64
+        let before = std.perf.heap_allocs()
+        for i in 80u64..100u64 {
+            let t = std.perf.now_ns()
+            r.render(frames[i], mut c)
+            let d = std.perf.now_ns() - t
+            moving = std.num.min(moving, d)
+            total = total + d
+        }
+        let moving_allocs = std.perf.heap_allocs() - before
+        let bg = DrawList.new()
+        bg.push(backdrop())
+        let base = std.u64.MAX
+        for _ in 0u32..20u32 {
+            let t = std.perf.now_ns()
+            r.render(bg, mut c)
+            base = std.num.min(base, std.perf.now_ns() - t)
+        }
+        std.sys.Stdio.eprintln("1080p vector frame (${frames[0].cmds.len()} commands): cold ${cold.to_f64() / 1000000.0} ms, warm still best ${still.to_f64() / 1000000.0} ms ($still_allocs allocations in 20), moving best ${moving.to_f64() / 1000000.0} mean ${total.to_f64() / 20000000.0} ms ($moving_allocs allocations in 20), backdrop alone ${base.to_f64() / 1000000.0} ms")
+        assert still_allocs == 0u64
+        assert moving_allocs <= 40u64
+    }
+}

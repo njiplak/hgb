@@ -1,0 +1,192 @@
+namespace scene_layout
+
+struct SeenText { x: f64, top: f64, w: f64, text: str }
+struct Seen { rects: Vec<[f64; 4]>, texts: Vec<SeenText> }
+
+/// Colour that marks the boxes compared with Chrome.
+const MARK: u32 = 0x102030FF
+
+priv fn push_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(std.f32.to_bits(v)) }
+
+priv fn push_dim(mut b: std.bytes.Bytes, d: Dim) {
+    match d {
+        Dim.Auto => push_f32(mut b, 0.0),
+        Dim.Px { v } | Dim.Percent { v } => push_f32(mut b, v),
+    }
+}
+priv fn dim_unit(d: Dim) -> u8 { match d { Dim.Auto => 0, Dim.Px { .. } => 1, Dim.Percent { .. } => 2 } }
+
+/// Writes `SIR1` straight from the field table in docs/CONTRACT.md section 1.
+fn encode_sir(doc: SceneDoc) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("SIR1")
+    b.push_u16_le(1)
+    b.push_u16_le(0)
+    b.push_u32_le(doc.width)
+    b.push_u32_le(doc.height)
+    b.push_u32_le(doc.nodes.len().to_u32())
+    for n in doc.nodes {
+        b.push_byte(match n.kind { NodeKind.Box => 0, NodeKind.Text => 1 })
+        b.push_byte(match n.position { Position.Relative => 0, Position.Absolute => 1 })
+        b.push_byte(match n.display { Display.Block => 0, Display.Flex => 1, Display.InlineBlock => 2, Display.None => 3 })
+        b.push_byte(match n.flex_direction { FlexDirection.Row => 0, FlexDirection.Column => 1 })
+        b.push_byte(if n.flex_wrap { 1 } else { 0 })
+        b.push_byte(match n.justify_content {
+            JustifyContent.FlexStart => 0,
+            JustifyContent.Center => 1,
+            JustifyContent.FlexEnd => 2,
+            JustifyContent.SpaceBetween => 3,
+        })
+        b.push_byte(match n.align_items {
+            AlignItems.Stretch => 0,
+            AlignItems.FlexStart => 1,
+            AlignItems.Center => 2,
+            AlignItems.FlexEnd => 3,
+        })
+        b.push_byte(match n.box_sizing { BoxSizing.ContentBox => 0, BoxSizing.BorderBox => 1 })
+        b.push_u32_le(n.parent.to_u32())
+        b.push_byte(dim_unit(n.width))
+        b.push_byte(dim_unit(n.height))
+        b.push_byte(dim_unit(n.flex_basis))
+        let flags: u8 = (n.grad_stops.len() * 16).to_u8()
+        if n.shadow is .Some(_) { flags = flags | 1 }
+        if n.transform is .Some(_) { flags = flags | 2 }
+        b.push_byte(flags)
+        push_dim(mut b, n.width)
+        push_dim(mut b, n.height)
+        for v in [n.max_width, n.left, n.top, n.right, n.bottom, n.flex_grow, n.flex_shrink] { push_f32(mut b, v) }
+        push_dim(mut b, n.flex_basis)
+        for v in [n.pad_top, n.pad_right, n.pad_bottom, n.pad_left] { push_f32(mut b, v) }
+        for v in [n.margin_top, n.margin_right, n.margin_bottom, n.margin_left] { push_f32(mut b, v) }
+        push_f32(mut b, n.row_gap)
+        push_f32(mut b, n.col_gap)
+        b.push_u32_le(n.bg_color)
+        push_f32(mut b, n.border_width)
+        b.push_u32_le(n.border_color)
+        push_f32(mut b, n.border_radius)
+        push_f32(mut b, n.opacity)
+        b.push_u32_le(n.text_color)
+        push_f32(mut b, n.font_size)
+        b.push_u16_le(n.font_weight)
+        b.push_u16_le(0)
+        push_f32(mut b, n.line_height)
+        if !n.grad_stops.is_empty() {
+            push_f32(mut b, n.grad_angle)
+            for stop in n.grad_stops {
+                push_f32(mut b, stop.pos)
+                b.push_u32_le(stop.color)
+            }
+        }
+        if n.shadow is .Some(s) {
+            for v in [s.dx, s.dy, s.blur, s.spread] { push_f32(mut b, v) }
+            b.push_u32_le(s.color)
+        }
+        if n.transform is .Some(t) {
+            for v in [t.m00, t.m01, t.m10, t.m11, t.tx, t.ty] { push_f32(mut b, v) }
+        }
+        if n.kind == NodeKind.Text {
+            b.push_u32_le(n.text.len().to_u32())
+            b.push_str(n.text)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn canvas(width: u32, height: u32) -> SceneDoc {
+    SceneDoc { width, height, nodes: [SceneNode {
+        display: Display.Flex,
+        flex_direction: FlexDirection.Column,
+        width: Dim.Px { v: width.to_f32() },
+        height: Dim.Px { v: height.to_f32() },
+    }] }
+}
+
+/// Appends a node and gives its index. Typography is inherited unless set.
+fn SceneDoc.add(mut d: SceneDoc, parent: i32, move n: SceneNode) -> i32 {
+    n.parent = parent
+    let p = parent.to_u64()
+    if n.font_size == 16.0 { n.font_size = d.nodes[p].font_size }
+    if n.font_weight == 400 { n.font_weight = d.nodes[p].font_weight }
+    if n.line_height == 1.2 { n.line_height = d.nodes[p].line_height }
+    d.nodes.push(move n)
+    d.nodes.len().to_i32() - 1
+}
+fn SceneDoc.text(mut d: SceneDoc, parent: i32, text: str) {
+    let _ = d.add(parent, SceneNode { kind: NodeKind.Text, text: text.clone() })
+}
+/// A box holding only text.
+fn SceneDoc.label(mut d: SceneDoc, parent: i32, move n: SceneNode, text: str) -> i32 {
+    let i = d.add(parent, move n)
+    d.text(i, text)
+    i
+}
+
+/// Remotion's `AbsoluteFill`.
+fn fill() -> SceneNode {
+    SceneNode {
+        position: Position.Absolute,
+        display: Display.Flex,
+        flex_direction: FlexDirection.Column,
+        left: 0.0, top: 0.0, right: 0.0, bottom: 0.0,
+        width: Dim.Percent { v: 100.0 },
+        height: Dim.Percent { v: 100.0 },
+    }
+}
+
+fn load_fonts() -> FontSet needs { std.sys.Fs } fails { std.sys.IoError, LayoutError } {
+    let dir = "examples/public/fonts"
+    if !std.sys.Fs.exists(dir)? { dir = "examples/public/fonts" }
+    FontSet.from_bytes(
+        std.sys.Fs.read("$dir/Inter_400Regular.ttf")?,
+        std.sys.Fs.read("$dir/Inter_600SemiBold.ttf")?,
+        std.sys.Fs.read("$dir/Inter_800ExtraBold.ttf")?,
+    )?
+}
+
+fn near(a: f64, b: f64, tolerance: f64) -> bool { a - b <= tolerance && b - a <= tolerance }
+
+/// Compares marked boxes (in any order) and text lines (in order) with Chrome's,
+/// printing each mismatch. `slack_y` allows for Chrome's rounded font ascents.
+fn matches(list: DrawList, fonts: FontSet, want: Seen, slack_y: f64) -> bool needs { std.sys.Stdio } {
+    let rects: Vec<[f64; 4]> = []
+    let texts: u64 = 0
+    let ok = true
+    for cmd in list.cmds {
+        match cmd {
+            DrawCmd.FillRect { x, y, w, h, color, .. } => {
+                if color == MARK { rects.push([x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64()]) }
+            },
+            DrawCmd.TextRun { x, y_baseline, font_size, font_weight, text, .. } => {
+                if texts < want.texts.len() {
+                    let t = want.texts[texts]
+                    let top = y_baseline.to_f64() - std.f64.floor(fonts.face(font_weight).ascent_px(font_size.to_f64()) + 0.5)
+                    // `measure` drops spaces at the edges, which Chrome's width includes.
+                    let w = if text.trim() == text { fonts.measure(text, font_size, font_weight).to_f64() } else { t.w }
+                    if text.trim() != t.text || !near(x.to_f64(), t.x, 0.05) || !near(top, t.top, 0.05) || !near(w, t.w, 0.05) {
+                        ok = false
+                        std.sys.Stdio.eprintln("text $texts: $x $top $w '$text', want ${t.x} ${t.top} ${t.w} '${t.text}'")
+                    }
+                }
+                texts = texts + 1
+            },
+            _ => {},
+        }
+    }
+    if rects.len() != want.rects.len() || texts != want.texts.len() {
+        std.sys.Stdio.eprintln("${rects.len()} boxes and $texts lines, want ${want.rects.len()} and ${want.texts.len()}")
+        return false
+    }
+    for r in want.rects {
+        let found = false
+        for g in rects {
+            if near(g[0], r[0], 0.05) && near(g[1], r[1], slack_y) && near(g[2], r[2], 0.05) && near(g[3], r[3], slack_y) {
+                found = true
+            }
+        }
+        if !found {
+            ok = false
+            std.sys.Stdio.eprintln("no box at ${r[0]} ${r[1]} ${r[2]} ${r[3]}")
+        }
+    }
+    ok
+}

@@ -1,0 +1,175 @@
+namespace hgb
+
+priv const FIXTURES: str = "js/fixtures/index.tsx"
+priv const FONTS: str = "examples/public/fonts"
+
+test "arguments" {
+    let a = parse_args(["render", "a.js", "Id", "-o", "x.mp4", "--threads", "6", "--bitrate", "5000000"])?
+    assert a.words.len() == 3 && a.words[2] == "Id" && a.out == "x.mp4"
+    assert a.workers == 6 && a.bitrate_bps == 5000000
+    for bad in [["--bitrate", "100000001"], ["--threads", "0"], ["--nope", "1"]] {
+        assert (try parse_args(bad)).is_err()
+    }
+    assert (try parse_args(["-o"])).is_err()
+
+    let d = parse_args(["list", "a.ts"])?
+    assert d.engine is .None && !d.vfr_holds && !d.no_audio && d.bitrate_bps == 0
+    let m = parse_args(["--engine", "motion-canvas", "--vfr-holds", "--no-audio", "--audio", "t.mp3", "--sans-font", "s.ttf"])?
+    assert m.engine is .Some(.MotionCanvas) && m.vfr_holds && m.no_audio && m.audio == "t.mp3" && m.sans_font == "s.ttf"
+    assert parse_args(["--engine", "remotion"])?.engine is .Some(.Remotion) && parse_args(["--engine", "auto"])?.engine is .None
+    assert (try parse_args(["--engine", "flash"])).is_err()
+}
+
+test "engine detection" {
+    assert detect_engine(b"import {makeProject} from '@motion-canvas/core';") == .MotionCanvas
+    assert detect_engine(b"globalThis.__mcHost = {}") == .MotionCanvas
+    assert detect_engine(b"import {registerRoot} from 'remotion';") == .Remotion
+}
+
+test "draw commands keep every field" {
+    let cmds: Vec<scene_layout.DrawCmd> = [
+        .PushLayer { opacity: 0.5, has_transform: true, cx: 1.0, cy: 2.0, m00: 3.0, m01: 4.0, m10: 5.0, m11: 6.0, tx: 7.0, ty: 8.0 },
+        .PopLayer,
+        .BoxShadow { x: 1.0, y: 2.0, w: 3.0, h: 4.0, radius: 5.0, dx: 6.0, dy: 7.0, blur: 8.0, spread: 9.0, color: 10 },
+        .FillRect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, radius: 5.0, color: 6 },
+        .FillLinearGradient { x: 1.0, y: 2.0, w: 3.0, h: 4.0, radius: 5.0, angle_deg: 6.0, stops: [scene_layout.GradStop { pos: 0.25, color: 7 }] },
+        .StrokeRect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, radius: 5.0, border_width: 6.0, color: 7 },
+        .TextRun { x: 1.0, y_baseline: 2.0, font_size: 3.0, font_weight: 600, color: 5, text: "six" },
+    ]
+    let c = to_raster(scene_layout.DrawList { cmds: move cmds }).cmds
+    assert c.len() == 7
+    assert c[0] is .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty }
+        && opacity == 0.5 && has_transform && cx == 1.0 && cy == 2.0 && m00 == 3.0 && m01 == 4.0 && m10 == 5.0 && m11 == 6.0 && tx == 7.0 && ty == 8.0
+    assert c[1] is .PopLayer
+    assert c[2] is .BoxShadow { x, y, w, h, radius, dx, dy, blur, spread, color }
+        && x == 1.0 && y == 2.0 && w == 3.0 && h == 4.0 && radius == 5.0 && dx == 6.0 && dy == 7.0 && blur == 8.0 && spread == 9.0 && color == 10
+    assert c[3] is .FillRect { x, y, w, h, radius, color } && x == 1.0 && y == 2.0 && w == 3.0 && h == 4.0 && radius == 5.0 && color == 6
+    assert c[4] is .FillLinearGradient { x, y, w, h, radius, angle_deg, stops }
+        && x == 1.0 && y == 2.0 && w == 3.0 && h == 4.0 && radius == 5.0 && angle_deg == 6.0 && stops.len() == 1 && stops[0].pos == 0.25 && stops[0].color == 7
+    assert c[5] is .StrokeRect { x, y, w, h, radius, border_width, color }
+        && x == 1.0 && y == 2.0 && w == 3.0 && h == 4.0 && radius == 5.0 && border_width == 6.0 && color == 7
+    assert c[6] is .TextRun { x, y_baseline, font_size, font_weight, color, text }
+        && x == 1.0 && y_baseline == 2.0 && font_size == 3.0 && font_weight == 600 && color == 5 && text == "six"
+}
+
+/// Renders reference frames from TypeScript to pixels; the worst similarity to Chrome's.
+priv fn worst_ssim(id: str, frames: [u32]) -> f64 needs { Qjs, Mc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
+    let worst = 1.0f64
+    let (code, engine) = load_code("examples/src/index.ts", .None)?
+    let js = JsEngine.open(code, engine, [])?
+    defer JsEngine.close(move js)
+    let p = StillPainter.new(engine, Fonts.load(FONTS, engine, "")?)?
+    let comp = js.composition(id, "", true)?
+    for frame in frames {
+        let digits = "0000$frame"
+        let name = digits[digits.len() - 4..digits.len()]
+        let png = std.sys.Fs.read("examples/baseline/frames/$id/frame-$name.png")?
+        let want = try { raster.decode_png(png)? } catch { _ => fail AppError { text: "cannot decode frame $name of $id" } }
+        let got = StillPainter.paint(mut p, js, comp, "", frame)?
+        worst = std.f64.min(worst, raster.compute_ssim(got, want).ssim)
+    }
+    worst
+}
+
+test "HelloMotion keyframes look like Chrome's" {
+    provide { std.sys.Host, Qjs, Mc } { assert worst_ssim("HelloMotion", [0, 30, 75, 149])? > 0.99 }
+}
+
+test "SlidesCaptions keyframes look like Chrome's" {
+    provide { std.sys.Host, Qjs, Mc } { assert worst_ssim("SlidesCaptions", [0, 45, 120, 210, 299])? > 0.99 }
+}
+
+test "video: held frames are painted once, and errors stop every thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc } {
+        let (code, engine) = load_code(FIXTURES, .None)?
+        let js = JsEngine.open(code, engine, [])?
+        defer JsEngine.close(move js)
+        let fonts = Fonts.load(FONTS, engine, "")?
+        let dir = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out = dir.join("v.mp4")?
+        for workers in [1u64, 4u64] {
+            let opts = RenderOptions { workers }
+            assert render_video(js, js.composition("Steps", "", true)?, "", fonts, out, opts)? == RenderStats { frames: 95, unique: 10 }
+            assert std.sys.Fs.read(out)?.len() > 1000
+            let throws = js.composition("Throws", "", true)?
+            let message = try { let _ = render_video(js, throws, "", fonts, out, opts)?; "" } catch { AppError { text } => text }
+            assert message.contains("boom at 40")
+            // The engine still works afterwards.
+            assert js.compositions("", true)?.len() == 2
+        }
+        let missing = try { js.composition("Nope", "", true)?.id } catch { AppError { text } => text }
+        assert missing.contains("Steps, Throws")
+    }
+}
+
+priv const PROJECT: str = "js/fixtures/mc/project.ts"
+
+priv fn red_at(c: raster.Canvas, x: u32, y: u32) -> u32 { c.pixel(x, y) & 255 }
+
+test "Motion Canvas: list, stills and mirrored dashes" {
+    provide { std.sys.Host, Qjs, Mc } {
+        let (code, engine) = load_code(PROJECT, .None)?
+        assert engine == .MotionCanvas
+        let fonts = Fonts.load(FONTS, engine, "")?
+        let js = JsEngine.open(code, engine, fonts.faces)?
+        defer JsEngine.close(move js)
+        let all = js.compositions("", true)?
+        assert all.len() == 3 && all[0].id == "mc-fixture" && all[1].id == "first" && all[2].id == "second"
+        let p = StillPainter.new(engine, fonts)?
+        let c = StillPainter.paint(mut p, js, js.composition("second", "", true)?, "", 5)?
+        // Dashes start at 3 o'clock: one runs down on the left, and up when mirrored.
+        for (x, y) in [(758u32, 565u32), (757u32, 580u32)] {
+            assert red_at(c, x, y) > 200 && red_at(c, x + 800, 1079 - y) > 200
+        }
+        // So the right half is the left half upside down, up to rounding.
+        for y in 330u32..750u32 {
+            for x in 350u32..770u32 {
+                let (a, b) = (red_at(c, x, y), red_at(c, x + 800, 1079 - y))
+                assert std.num.max(a, b) - std.num.min(a, b) <= 24
+            }
+        }
+    }
+}
+
+priv fn u32le(mut b: Vec<u8>, v: u32) {
+    for i in 0u32..4u32 { b.push(((v >> (8 * i)) & 255).to_u8()) }
+}
+
+/// One second of 440 Hz, 16-bit mono at 48 kHz.
+priv fn tone() -> Vec<u8> {
+    let n = 48000u32
+    let b: Vec<u8> = []
+    b.push_bytes(b"RIFF"); u32le(mut b, 36 + 2 * n); b.push_bytes(b"WAVEfmt "); u32le(mut b, 16)
+    u32le(mut b, 0x00010001); u32le(mut b, 48000); u32le(mut b, 96000); u32le(mut b, 0x00100002)
+    b.push_bytes(b"data"); u32le(mut b, 2 * n)
+    for i in 0u32..n {
+        let v = (std.f64.sin(i.to_f64() * 440.0 * 2.0 * std.f64.PI / 48000.0) * 9000.0 + 32768.0).to_u32() ^ 0x8000
+        b.push((v & 255).to_u8())
+        b.push((v >> 8).to_u8())
+    }
+    b
+}
+
+test "Motion Canvas video: holds, sound, unknown length" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc } {
+        let (code, engine) = load_code(PROJECT, .None)?
+        let fonts = Fonts.load(FONTS, engine, "")?
+        let dir = std.r#test.TempDir.with_prefix("hgb-test-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wav = dir.join("tone.wav")?
+        std.sys.Fs.write(wav, tone())?
+        let first: Option<RenderStats> = .None
+        for (vfr_holds, sound) in [(false, false), (true, false), (true, true)] {
+            let js = JsEngine.open(code, engine, fonts.faces)?
+            defer JsEngine.close(move js)
+            let out = dir.join("v.mp4")?
+            let stats = render_video(js, js.composition("mc-fixture", "", false)?, "", fonts, out, RenderOptions { vfr_holds, audio: if sound { wav.clone() } else { "" } })?
+            // 30 + 20 frames and the project's last one.
+            assert stats.frames >= 50 && stats.frames <= 51 && stats.unique >= 11 && stats.unique <= 13
+            if first is .Some(s) { assert stats == s } else { first = .Some(stats) }
+            let mp4 = std.text.from_utf8_lossy(std.sys.Fs.read(out)?)
+            assert mp4.contains("avc1") && mp4.contains("mp4a") == sound
+        }
+    }
+}

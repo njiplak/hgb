@@ -1,0 +1,26 @@
+{
+  "name": "hgb-remotion-baseline",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "studio": "remotion studio",
+    "typecheck": "tsc --noEmit",
+    "render:hello": "remotion render HelloMotion out/HelloMotion.mp4",
+    "render:slides": "remotion render SlidesCaptions out/SlidesCaptions.mp4",
+    "render:slides-long": "remotion render SlidesCaptionsLong out/SlidesCaptionsLong.mp4",
+    "bench": "node bench.mjs"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.552",
+    "@remotion/fonts": "4.0.552",
+    "@remotion/renderer": "4.0.552",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.552"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "typescript": "^5.9.0"
+  }
+}

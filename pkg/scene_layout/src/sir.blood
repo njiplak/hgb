@@ -1,0 +1,283 @@
+namespace scene_layout
+
+/// Everything that can go wrong between raw bytes and a `DrawList`.
+@derive(Copy, Eq, Show)
+pub enum LayoutError {
+    BadMagic,
+    BadVersion { version: u16 },
+    Truncated { at: u64 },
+    TrailingBytes { at: u64 },
+    BadParent { node: u64 },
+    BadEnum { node: u64 },
+    BadUtf8 { node: u64 },
+    TooDeep { node: u64 },
+    BadFont,
+}
+
+@derive(Copy, Eq, Show) pub enum NodeKind { Box, Text }
+@derive(Copy, Eq, Show) pub enum Position { Relative, Absolute }
+@derive(Copy, Eq, Show) pub enum Display { Block, Flex, InlineBlock, None }
+@derive(Copy, Eq, Show) pub enum FlexDirection { Row, Column }
+@derive(Copy, Eq, Show) pub enum JustifyContent { FlexStart, Center, FlexEnd, SpaceBetween }
+@derive(Copy, Eq, Show) pub enum AlignItems { Stretch, FlexStart, Center, FlexEnd }
+@derive(Copy, Eq, Show) pub enum BoxSizing { ContentBox, BorderBox }
+@derive(Copy, Eq, Show) pub enum Dim { Auto, Px { v: f32 }, Percent { v: f32 } }
+
+@derive(Copy, Eq, Show) pub struct GradStop { pub pos: f32, pub color: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct BoxShadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Transform2D {
+    pub m00: f32,
+    pub m01: f32,
+    pub m10: f32,
+    pub m11: f32,
+    pub tx: f32,
+    pub ty: f32,
+}
+
+/// One decoded `SIR1` node. `NaN` means "unset" for `max_width` and the four insets.
+pub struct SceneNode {
+    pub kind: NodeKind = NodeKind.Box,
+    pub position: Position = Position.Relative,
+    pub display: Display = Display.Block,
+    pub flex_direction: FlexDirection = FlexDirection.Row,
+    pub flex_wrap: bool = false,
+    pub justify_content: JustifyContent = JustifyContent.FlexStart,
+    pub align_items: AlignItems = AlignItems.Stretch,
+    pub box_sizing: BoxSizing = BoxSizing.ContentBox,
+    pub parent: i32 = -1,
+    pub width: Dim = Dim.Auto,
+    pub height: Dim = Dim.Auto,
+    pub flex_basis: Dim = Dim.Auto,
+    pub max_width: f32 = std.f32.NAN,
+    pub left: f32 = std.f32.NAN,
+    pub top: f32 = std.f32.NAN,
+    pub right: f32 = std.f32.NAN,
+    pub bottom: f32 = std.f32.NAN,
+    pub flex_grow: f32 = 0.0,
+    pub flex_shrink: f32 = 1.0,
+    pub pad_top: f32 = 0.0,
+    pub pad_right: f32 = 0.0,
+    pub pad_bottom: f32 = 0.0,
+    pub pad_left: f32 = 0.0,
+    pub margin_top: f32 = 0.0,
+    pub margin_right: f32 = 0.0,
+    pub margin_bottom: f32 = 0.0,
+    pub margin_left: f32 = 0.0,
+    pub row_gap: f32 = 0.0,
+    pub col_gap: f32 = 0.0,
+    pub bg_color: u32 = 0,
+    pub border_width: f32 = 0.0,
+    pub border_color: u32 = 0,
+    pub border_radius: f32 = 0.0,
+    pub opacity: f32 = 1.0,
+    pub text_color: u32 = 0x000000FF,
+    pub font_size: f32 = 16.0,
+    pub font_weight: u16 = 400,
+    pub line_height: f32 = 1.2,
+    pub grad_angle: f32 = 0.0,
+    pub grad_stops: Vec<GradStop> = [],
+    pub shadow: Option<BoxShadow> = .None,
+    pub transform: Option<Transform2D> = .None,
+    pub text: str = "",
+}
+
+pub struct SceneDoc {
+    pub width: u32,
+    pub height: u32,
+    pub nodes: Vec<SceneNode>,
+}
+
+const HEADER_LEN: u64 = 20
+const NODE_LEN: u64 = 132
+const MAX_DEPTH: u32 = 256
+
+/// Fast deterministic 64-bit hash of a whole `SIR1` buffer, for static-frame caching.
+pub fn hash_sir(bytes: [u8]) -> u64 { std.hash.xxh64(bytes, 0) }
+
+priv fn need(b: [u8], at: u64, n: u64) fails { LayoutError } {
+    if n > b.len() || at > b.len() - n { fail LayoutError.Truncated { at } }
+}
+
+priv fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+priv fn dim_of(unit: u8, v: f32, node: u64) -> Dim fails { LayoutError } {
+    match unit {
+        0 => Dim.Auto,
+        1 => Dim.Px { v },
+        2 => Dim.Percent { v },
+        _ => fail LayoutError.BadEnum { node },
+    }
+}
+
+/// Decodes a complete `SIR1` buffer. Parents must precede children, and the
+/// buffer must end exactly after the last node.
+pub fn decode_sir(b: [u8]) -> SceneDoc fails { LayoutError } {
+    need(b, 0, HEADER_LEN)?
+    if b[0] != 0x53 || b[1] != 0x49 || b[2] != 0x52 || b[3] != 0x31 { fail LayoutError.BadMagic }
+    let version = std.bytes.load_u16_le(b, 4)
+    if version != 1 { fail LayoutError.BadVersion { version } }
+    let count = std.bytes.load_u32_le(b, 16).to_u64()
+    if count > (b.len() - HEADER_LEN) / NODE_LEN { fail LayoutError.Truncated { at: b.len() } }
+    let nodes = Vec.with_capacity<SceneNode>(count)
+    let depths = Vec.with_capacity<u32>(count)
+    let at: u64 = HEADER_LEN
+    for i in 0..count {
+        let n = decode_node(b, mut at, i)?
+        let depth: u32 = 0
+        if n.parent >= 0 {
+            let p = n.parent.to_u64()
+            if p >= i { fail LayoutError.BadParent { node: i } }
+            if nodes[p].kind == NodeKind.Text { fail LayoutError.BadParent { node: i } }
+            depth = depths[p] + 1
+            if depth > MAX_DEPTH { fail LayoutError.TooDeep { node: i } }
+        } else if n.parent != -1 {
+            fail LayoutError.BadParent { node: i }
+        }
+        depths.push(depth)
+        nodes.push(move n)
+    }
+    if at != b.len() { fail LayoutError.TrailingBytes { at } }
+    SceneDoc {
+        width: std.bytes.load_u32_le(b, 8),
+        height: std.bytes.load_u32_le(b, 12),
+        nodes,
+    }
+}
+
+priv fn decode_node(b: [u8], mut at: u64, node: u64) -> SceneNode fails { LayoutError } {
+    need(b, at, NODE_LEN)?
+    let h = b[at..at + NODE_LEN]
+    at = at + NODE_LEN
+    let flags = h[15]
+    let stop_count = (flags >> 4).to_u64()
+    if stop_count > 8 { fail LayoutError.BadEnum { node } }
+    let n = SceneNode {
+        kind: match h[0] {
+            0 => NodeKind.Box,
+            1 => NodeKind.Text,
+            _ => fail LayoutError.BadEnum { node },
+        },
+        position: match h[1] {
+            0 => Position.Relative,
+            1 => Position.Absolute,
+            _ => fail LayoutError.BadEnum { node },
+        },
+        display: match h[2] {
+            0 => Display.Block,
+            1 => Display.Flex,
+            2 => Display.InlineBlock,
+            3 => Display.None,
+            _ => fail LayoutError.BadEnum { node },
+        },
+        flex_direction: match h[3] {
+            0 => FlexDirection.Row,
+            1 => FlexDirection.Column,
+            _ => fail LayoutError.BadEnum { node },
+        },
+        flex_wrap: match h[4] {
+            0 => false,
+            1 => true,
+            _ => fail LayoutError.BadEnum { node },
+        },
+        justify_content: match h[5] {
+            0 => JustifyContent.FlexStart,
+            1 => JustifyContent.Center,
+            2 => JustifyContent.FlexEnd,
+            3 => JustifyContent.SpaceBetween,
+            _ => fail LayoutError.BadEnum { node },
+        },
+        align_items: match h[6] {
+            0 => AlignItems.Stretch,
+            1 => AlignItems.FlexStart,
+            2 => AlignItems.Center,
+            3 => AlignItems.FlexEnd,
+            _ => fail LayoutError.BadEnum { node },
+        },
+        box_sizing: match h[7] {
+            0 => BoxSizing.ContentBox,
+            1 => BoxSizing.BorderBox,
+            _ => fail LayoutError.BadEnum { node },
+        },
+        parent: std.bytes.load_i32_le(h, 8),
+        width: dim_of(h[12], f32_at(h, 16), node)?,
+        height: dim_of(h[13], f32_at(h, 20), node)?,
+        flex_basis: dim_of(h[14], f32_at(h, 52), node)?,
+        max_width: f32_at(h, 24),
+        left: f32_at(h, 28),
+        top: f32_at(h, 32),
+        right: f32_at(h, 36),
+        bottom: f32_at(h, 40),
+        flex_grow: f32_at(h, 44),
+        flex_shrink: f32_at(h, 48),
+        pad_top: f32_at(h, 56),
+        pad_right: f32_at(h, 60),
+        pad_bottom: f32_at(h, 64),
+        pad_left: f32_at(h, 68),
+        margin_top: f32_at(h, 72),
+        margin_right: f32_at(h, 76),
+        margin_bottom: f32_at(h, 80),
+        margin_left: f32_at(h, 84),
+        row_gap: f32_at(h, 88),
+        col_gap: f32_at(h, 92),
+        bg_color: std.bytes.load_u32_le(h, 96),
+        border_width: f32_at(h, 100),
+        border_color: std.bytes.load_u32_le(h, 104),
+        border_radius: f32_at(h, 108),
+        opacity: f32_at(h, 112),
+        text_color: std.bytes.load_u32_le(h, 116),
+        font_size: f32_at(h, 120),
+        font_weight: std.bytes.load_u16_le(h, 124),
+        line_height: f32_at(h, 128),
+    }
+    if stop_count > 0 {
+        need(b, at, 4 + stop_count * 8)?
+        n.grad_angle = f32_at(b, at)
+        at = at + 4
+        for _ in 0..stop_count {
+            n.grad_stops.push(GradStop { pos: f32_at(b, at), color: std.bytes.load_u32_le(b, at + 4) })
+            at = at + 8
+        }
+    }
+    if flags & 1 != 0 {
+        need(b, at, 20)?
+        n.shadow = .Some(BoxShadow {
+            dx: f32_at(b, at),
+            dy: f32_at(b, at + 4),
+            blur: f32_at(b, at + 8),
+            spread: f32_at(b, at + 12),
+            color: std.bytes.load_u32_le(b, at + 16),
+        })
+        at = at + 20
+    }
+    if flags & 2 != 0 {
+        need(b, at, 24)?
+        n.transform = .Some(Transform2D {
+            m00: f32_at(b, at),
+            m01: f32_at(b, at + 4),
+            m10: f32_at(b, at + 8),
+            m11: f32_at(b, at + 12),
+            tx: f32_at(b, at + 16),
+            ty: f32_at(b, at + 20),
+        })
+        at = at + 24
+    }
+    if n.kind == NodeKind.Text {
+        need(b, at, 4)?
+        let len = std.bytes.load_u32_le(b, at).to_u64()
+        at = at + 4
+        need(b, at, len)?
+        n.text = std.bytes.to_str(b[at..at + len]) catch { std.Malformed { .. } => fail LayoutError.BadUtf8 { node } }
+        at = at + len
+    }
+    n
+}

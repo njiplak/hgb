@@ -1,0 +1,23 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/hgb
+.DS_Store
+.env
+.env.*
+*.mp4
+*.mov
+
+# Remotion baseline (examples/baseline/ is kept on purpose)
+examples/node_modules/
+examples/out/
+examples/build/
+examples/.remotion/
+
+# Rendered videos, frames, benchmarks and the release binary
+/out/

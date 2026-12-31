@@ -1,0 +1,168 @@
+namespace scene_layout
+
+/// Draw commands in painter's order (docs/CONTRACT.md section 3).
+pub enum DrawCmd {
+    PushLayer { opacity: f32, has_transform: bool, cx: f32, cy: f32, m00: f32, m01: f32, m10: f32, m11: f32, tx: f32, ty: f32 },
+    PopLayer,
+    BoxShadow { x: f32, y: f32, w: f32, h: f32, radius: f32, dx: f32, dy: f32, blur: f32, spread: f32, color: u32 },
+    FillRect { x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32 },
+    FillLinearGradient { x: f32, y: f32, w: f32, h: f32, radius: f32, angle_deg: f32, stops: Vec<GradStop> },
+    StrokeRect { x: f32, y: f32, w: f32, h: f32, radius: f32, border_width: f32, color: u32 },
+    TextRun { x: f32, y_baseline: f32, font_size: f32, font_weight: u16, color: u32, text: str },
+}
+
+pub struct DrawList { pub cmds: Vec<DrawCmd> }
+
+/// Decodes a `SIR1` buffer, lays it out and gives its draw commands.
+pub fn layout_sir(sir_bytes: [u8], fonts: FontSet) -> DrawList fails { LayoutError } {
+    layout_doc(decode_sir(sir_bytes)?, fonts)
+}
+
+/// Lays out an already decoded scene.
+pub fn layout_doc(move doc: SceneDoc, fonts: FontSet) -> DrawList {
+    let s = Scene.new(move doc)
+    let st = layout_scene(s, fonts)
+    let out = DrawList { cmds: [] }
+    for i in 0..s.doc.nodes.len() {
+        let node = s.node(i)
+        if node.parent < 0 && node.display != Display.None {
+            paint_layer(mut out.cmds, st, s, Lifted { node: i, x: st.rects[i].x, y: st.rects[i].y })
+        }
+    }
+    out
+}
+
+/// A node with the canvas position of its border box, before any transform.
+@derive(Copy) struct Lifted { node: u64, x: f64, y: f64 }
+
+priv fn child_at(st: LayoutState, at: Lifted, c: u64) -> Lifted {
+    Lifted { node: c, x: at.x + st.rects[c].x, y: at.y + st.rects[c].y }
+}
+
+/// Nodes that CSS paints above the in-flow content around them. A `Relative` node
+/// counts only when it has an inset, since `SIR1` also uses it for static nodes.
+priv fn is_lifted(n: SceneNode) -> bool {
+    n.position == Position.Absolute || n.opacity < 1.0 || n.transform is .Some(_)
+        || !unset(n.left.to_f64()) || !unset(n.top.to_f64()) || !unset(n.right.to_f64()) || !unset(n.bottom.to_f64())
+}
+
+/// Paints a node, then its lifted descendants in tree order.
+priv fn paint_layer(mut out: Vec<DrawCmd>, st: LayoutState, s: Scene, at: Lifted) {
+    let node = s.node(at.node)
+    if node.opacity <= 0.0 { return }
+    let layered = node.opacity < 1.0
+    let t = Transform2D { m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, tx: 0.0, ty: 0.0 }
+    let has_transform = false
+    if node.transform is .Some(own) {
+        has_transform = own != t
+        t = own
+    }
+    layered = layered || has_transform
+    if layered {
+        let r = st.rects[at.node]
+        out.push(DrawCmd.PushLayer {
+            opacity: node.opacity,
+            has_transform,
+            cx: (at.x + r.w * 0.5).to_f32(),
+            cy: (at.y + r.h * 0.5).to_f32(),
+            m00: t.m00,
+            m01: t.m01,
+            m10: t.m10,
+            m11: t.m11,
+            tx: t.tx,
+            ty: t.ty,
+        })
+    }
+    let lifted: Vec<Lifted> = []
+    paint_whole(mut out, mut lifted, st, s, at)
+    lifted.sort_by() { (a: Lifted, b: Lifted) -> Ordering => a.node.cmp(b.node) }
+    for l in lifted { paint_layer(mut out, st, s, l) }
+    if layered { out.push(DrawCmd.PopLayer) }
+}
+
+/// Paints a node and its in-flow contents; lifted descendants go to `lifted`.
+priv fn paint_whole(mut out: Vec<DrawCmd>, mut lifted: Vec<Lifted>, st: LayoutState, s: Scene, at: Lifted) {
+    paint_box(mut out, st, s, at)
+    paint_blocks(mut out, st, s, at)
+    paint_content(mut out, mut lifted, st, s, at)
+}
+
+/// Whether `c` is an in-flow block of a block container, painted in two passes.
+priv fn is_flow_block(s: Scene, parent: SceneNode, c: SceneNode) -> bool {
+    parent.display != Display.Flex && c.display != Display.None && !is_inline(c) && !is_lifted(c)
+}
+
+/// Backgrounds and borders of nested blocks, which go below all inline content.
+priv fn paint_blocks(mut out: Vec<DrawCmd>, st: LayoutState, s: Scene, at: Lifted) {
+    let node = s.node(at.node)
+    for c in s.children(at.node) {
+        if !is_flow_block(s, node, s.node(c)) { continue }
+        let child = child_at(st, at, c)
+        paint_box(mut out, st, s, child)
+        paint_blocks(mut out, st, s, child)
+    }
+}
+
+priv fn paint_content(mut out: Vec<DrawCmd>, mut lifted: Vec<Lifted>, st: LayoutState, s: Scene, at: Lifted) {
+    let node = s.node(at.node)
+    for item in st.inline[at.node] {
+        if !item.atomic {
+            paint_text(mut out, s.node(item.node), at, item)
+        } else if !is_lifted(s.node(item.node)) {
+            paint_whole(mut out, mut lifted, st, s, child_at(st, at, item.node))
+        }
+    }
+    for c in s.children(at.node) {
+        let child = s.node(c)
+        if child.display == Display.None { continue }
+        if child.kind == NodeKind.Box && is_lifted(child) {
+            lifted.push(child_at(st, at, c))
+        } else if node.display == Display.Flex {
+            paint_whole(mut out, mut lifted, st, s, child_at(st, at, c))
+        } else if !is_inline(child) {
+            paint_content(mut out, mut lifted, st, s, child_at(st, at, c))
+        }
+    }
+}
+
+priv fn paint_text(mut out: Vec<DrawCmd>, n: SceneNode, at: Lifted, item: InlineItem) {
+    if n.text_color & 0xFF == 0 || item.text.is_empty() { return }
+    out.push(DrawCmd.TextRun {
+        x: (at.x + item.x).to_f32(),
+        y_baseline: (at.y + item.y_baseline).to_f32(),
+        font_size: n.font_size,
+        font_weight: n.font_weight,
+        color: n.text_color,
+        text: item.text.clone(),
+    })
+}
+
+/// A node's own decorations: shadow, background colour, gradient, then border.
+priv fn paint_box(mut out: Vec<DrawCmd>, st: LayoutState, s: Scene, at: Lifted) {
+    let node = s.node(at.node)
+    let r = st.rects[at.node]
+    if node.kind == NodeKind.Text || r.w <= 0.0 || r.h <= 0.0 { return }
+    let x = at.x.to_f32()
+    let y = at.y.to_f32()
+    let w = r.w.to_f32()
+    let h = r.h.to_f32()
+    let radius = std.f32.min(node.border_radius, std.f32.min(w, h) * 0.5)
+    if node.shadow is .Some(b) {
+        if b.color & 0xFF != 0 {
+            out.push(DrawCmd.BoxShadow {
+                x, y, w, h, radius, dx: b.dx, dy: b.dy, blur: b.blur, spread: b.spread, color: b.color,
+            })
+        }
+    }
+    if node.bg_color & 0xFF != 0 { out.push(DrawCmd.FillRect { x, y, w, h, radius, color: node.bg_color }) }
+    if !node.grad_stops.is_empty() {
+        out.push(DrawCmd.FillLinearGradient {
+            x, y, w, h, radius, angle_deg: node.grad_angle, stops: node.grad_stops.clone(),
+        })
+    }
+    if node.border_width > 0.0 && node.border_color & 0xFF != 0 {
+        out.push(DrawCmd.StrokeRect {
+            x, y, w, h, radius, border_width: node.border_width, color: node.border_color,
+        })
+    }
+}

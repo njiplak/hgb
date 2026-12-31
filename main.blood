@@ -1,0 +1,273 @@
+namespace hgb
+
+priv const USAGE: str = r#"hgb: renders Remotion and Motion Canvas projects without a browser
+
+  hgb render <entry> <composition> -o out.mp4 [render options]
+  hgb still  <entry> <composition> <frame> -o out.png
+  hgb list   <entry>
+  hgb verify <entry> [--baseline-dir DIR] [--out-dir DIR]
+
+<entry> is a .ts/.tsx entry point (bundled with bun; run from the repository root)
+or a .js bundle built by js/bundle.mjs or js/mc/bundle.mjs. The compositions of a
+Motion Canvas project are the project itself and each of its scenes.
+
+  --engine NAME     auto, remotion or motion-canvas (default: auto, from the entry)
+  --props JSON      Remotion input props (default: the composition's defaultProps)
+  --fonts-dir DIR   folder with the Inter TTFs (default: examples/public/fonts)
+  --sans-font PATH  sans-serif TTF for Motion Canvas, static or variable
+                    (default: assets/fonts/InterVariable.ttf)
+
+Render options:
+  --bitrate BPS     video bitrate, at most 100000000 (default: 8000000)
+  --threads N       painting threads
+  --vfr-holds       store still stretches as long frames: faster and smaller
+  --audio PATH      sound track (default: the project's own)
+  --no-audio        no sound track
+
+verify compares keyframes with reference PNGs: Remotion's own <id>/frame-NNNN.png
+of the examples, or for Motion Canvas every ref_<scene>_f<NNNNN>.png in the
+baseline folder, with frames counted from the start of the project.
+"#
+
+priv const BUN: str = "bun"
+
+priv struct Args {
+    words: Vec<str> = [],
+    out: str = "",
+    props: str = "",
+    fonts_dir: str = "examples/public/fonts",
+    sans_font: str = "",
+    engine: Option<Engine> = .None,
+    /// Empty: depends on the engine.
+    baseline_dir: str = "",
+    out_dir: str = "",
+    audio: str = "",
+    no_audio: bool = false,
+    vfr_holds: bool = false,
+    bitrate_bps: u32 = 0,
+    workers: u64 = DEFAULT_WORKERS,
+}
+
+priv fn parse_args(argv: [str]) -> Args fails { AppError } {
+    let a = Args {}
+    let i = 0u64
+    while i < argv.len() {
+        let arg = argv[i]
+        i = i + 1
+        if !arg.starts_with("-") {
+            a.words.push(arg.clone())
+            continue
+        }
+        if arg == "--no-audio" { a.no_audio = true; continue }
+        if arg == "--vfr-holds" { a.vfr_holds = true; continue }
+        if i == argv.len() { fail AppError { text: "$arg needs a value" } }
+        let value = argv[i].clone()
+        i = i + 1
+        match arg {
+            "-o" => { a.out = value },
+            "--props" => { a.props = value },
+            "--fonts-dir" => { a.fonts_dir = value },
+            "--sans-font" => { a.sans_font = value },
+            "--audio" => { a.audio = value },
+            "--engine" => {
+                a.engine = match value {
+                    "auto" => .None,
+                    "remotion" => .Some(.Remotion),
+                    "motion-canvas" => .Some(.MotionCanvas),
+                    _ => fail AppError { text: "--engine must be auto, remotion or motion-canvas, got \"$value\"" },
+                }
+            },
+            "--baseline-dir" => { a.baseline_dir = value },
+            "--out-dir" => { a.out_dir = value },
+            "--bitrate" => { a.bitrate_bps = whole(arg, value, 1, MAX_BITRATE_BPS.to_u64())?.to_u32() },
+            "--threads" => { a.workers = whole(arg, value, 1, 64)? },
+            _ => fail AppError { text: "unknown option $arg" },
+        }
+    }
+    a
+}
+
+priv fn whole(name: str, value: str, lo: u64, hi: u64) -> u64 fails { AppError } {
+    let n = try { std.num.parse_u64(value)? } catch { _ => fail AppError { text: "$name must be a whole number, got \"$value\"" } }
+    if n < lo || n > hi { fail AppError { text: "$name must be in $lo..=$hi, got $n" } }
+    n
+}
+
+/// Motion Canvas entry points import it, and its bundles install the host that `csrc/mc_bridge.c` calls.
+priv fn detect_engine(source: [u8]) -> Engine {
+    let text = std.text.from_utf8_lossy(source)
+    if text.contains("@motion-canvas/") || text.contains("__mcHost") { .MotionCanvas } else { .Remotion }
+}
+
+/// The bundle's code; a TypeScript entry point is bundled first.
+priv fn load_code(entry: str, choice: Option<Engine>) -> (Vec<u8>, Engine) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { AppError, std.sys.IoError } {
+    let source = std.sys.Fs.read(entry)?
+    let engine = choice ?? detect_engine(source)
+    if !entry.ends_with(".ts") && !entry.ends_with(".tsx") { return (move source, engine) }
+    let dir = std.r#test.TempDir.with_prefix("hgb-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let out = dir.join("bundle.js")?
+    let cmd = std.sys.command(BUN)
+    let bundler = match engine { .Remotion => "js/bundle.mjs", .MotionCanvas => "js/mc/bundle.mjs" }
+    cmd.args = [bundler.clone(), entry.clone(), out.clone()]
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => fail AppError { text: "bundling $entry failed:\n${output.stderr}" },
+        _ => ?,
+    }
+    (std.sys.Fs.read(out)?, engine)
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+}
+
+priv fn run_render(a: Args, js: JsEngine, fonts: Fonts) needs { Qjs, Mc, VideoEnc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let comp = js.composition(a.words[2], a.props, false)?
+    let audio = if a.no_audio { "" } else if a.audio.is_empty() { comp.audio.clone() } else { a.audio.clone() }
+    make_parent(a.out)?
+    let s = render_video(js, comp, a.props, fonts, a.out, RenderOptions { bitrate_bps: a.bitrate_bps, workers: a.workers, vfr_holds: a.vfr_holds, audio })?
+    let secs = (std.perf.now_ns() - start).to_f64() / 1e9
+    let took = std.text.fmt_f64_fixed(secs, 3)
+    let rate = std.text.fmt_f64_fixed(s.frames.to_f64() / secs, 1)
+    std.sys.Stdio.write_out("${a.out}: ${s.frames} frames in $took s ($rate fps), ${s.unique} painted, ${s.frames - s.unique} held\n")?
+}
+
+/// Paints single frames.
+priv struct StillPainter { p: Painter, scene: Vec<u8> }
+
+fn StillPainter.new(engine: Engine, fonts: Fonts) -> StillPainter fails { AppError } {
+    StillPainter { p: Painter.new(engine, fonts)?, scene: Vec.filled<u8>(65536, 0) }
+}
+
+fn StillPainter.paint(mut s: StillPainter, js: JsEngine, comp: Composition, props: str, frame: u32) -> raster.Canvas needs { Qjs, Mc } fails { AppError } {
+    // Unknown lengths are checked by the engine.
+    if frame >= comp.durationInFrames && comp.durationInFrames != 0 {
+        fail AppError { text: "${comp.id} has frames 0..${comp.durationInFrames}, not $frame" }
+    }
+    let n = js.render_frame(comp.id, props, frame, mut s.scene)?
+    let canvas = raster.Canvas.new(comp.width, comp.height)
+    s.p.paint(s.scene[0..n], mut canvas)?
+    canvas
+}
+
+priv fn save_png(path: str, canvas: raster.Canvas) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let png = try { raster.encode_png(canvas)? } catch { _ => fail AppError { text: "cannot encode $path" } }
+    make_parent(path)?
+    std.sys.Fs.write(path, png)?
+}
+
+priv fn run_still(a: Args, js: JsEngine, fonts: Fonts) needs { Qjs, Mc, std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let comp = js.composition(a.words[2], a.props, false)?
+    let frame = whole("<frame>", a.words[3], 0, std.i32.MAX.to_u64())?.to_u32()
+    let p = StillPainter.new(js.engine, fonts)?
+    save_png(a.out, p.paint(js, comp, a.props, frame)?)?
+}
+
+priv fn run_list(a: Args, js: JsEngine) needs { Qjs, Mc, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+    for c in js.compositions(a.props, true)? {
+        std.sys.Stdio.write_out("${c.id}  ${c.width}x${c.height}  ${c.fps} fps  ${c.durationInFrames} frames\n")?
+    }
+}
+
+/// A frame to compare: where the reference is and where ours goes.
+priv struct Keyframe { id: str, label: str, frame: u32, want: str, got: str }
+
+priv fn or_default(s: str, default: str) -> str { if s.is_empty() { default.clone() } else { s.clone() } }
+
+/// The frames of the examples that `examples/baseline` has Remotion's own PNGs of.
+priv fn example_keyframes(a: Args) -> Vec<Keyframe> {
+    let base = or_default(a.baseline_dir, "examples/baseline/frames")
+    let out = or_default(a.out_dir, "out/blood_frames")
+    let hello: Vec<u32> = [0, 30, 75, 149]
+    let slides: Vec<u32> = [0, 45, 120, 210, 299]
+    let keys: Vec<Keyframe> = []
+    for (id, frames) in [("HelloMotion", hello), ("SlidesCaptions", slides)] {
+        for frame in frames {
+            let digits = "0000$frame"
+            let name = "$id/frame-${digits[digits.len() - 4..digits.len()]}.png"
+            keys.push(Keyframe { id: id.clone(), label: id.clone(), frame, want: std.path.join(base, name), got: std.path.join(out, name) })
+        }
+    }
+    keys
+}
+
+/// `ref_<scene>_f<NNNNN>.png` files, in the order of their frames so that no scene plays twice.
+priv fn project_keyframes(a: Args, project: str) -> Vec<Keyframe> needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let base = or_default(a.baseline_dir, "out/mc_frames")
+    let out = or_default(a.out_dir, base)
+    let keys: Vec<Keyframe> = []
+    for entry in std.sys.Fs.list(base)? {
+        let name = entry.name.clone()
+        if !name.starts_with("ref_") || !name.ends_with(".png") { continue }
+        let stem = name[4..name.len() - 4].clone()
+        let at = stem.rfind("_f") ?? 0
+        if at == 0 { continue }
+        let frame = whole(name, stem[at + 2..stem.len()].clone(), 0, std.i32.MAX.to_u64())?.to_u32()
+        keys.push(Keyframe { id: project.clone(), label: stem[0..at].clone(), frame, want: std.path.join(base, name), got: std.path.join(out, "blood_$stem.png") })
+    }
+    if keys.is_empty() { fail AppError { text: "no ref_<scene>_f<NNNNN>.png in $base" } }
+    keys.sort_by { x, y => x.frame.cmp(y.frame) }
+    keys
+}
+
+/// Compares keyframes with reference PNGs.
+priv fn run_verify(a: Args, js: JsEngine, fonts: Fonts) needs { Qjs, Mc, std.sys.Fs, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+    let comps = js.compositions(a.props, false)?
+    let keys = match js.engine { .Remotion => example_keyframes(a), .MotionCanvas => project_keyframes(a, comps[0].id)? }
+    let p = StillPainter.new(js.engine, fonts)?
+    std.sys.Stdio.write_out("composition      frame  SSIM      MAE r/g/b            max\n")?
+    for k in keys {
+        let i = comps.find_index { c => c.id == k.id } ?? fail AppError { text: "no composition \"${k.id}\"" }
+        let canvas = p.paint(js, comps[i], a.props, k.frame)?
+        save_png(k.got, canvas)?
+        let png = std.sys.Fs.read(k.want)?
+        let want = try { raster.decode_png(png)? } catch {
+            _ => fail AppError { text: "cannot decode ${k.want}" },
+        }
+        if want.width != canvas.width || want.height != canvas.height {
+            fail AppError { text: "${k.want} is ${want.width}x${want.height}, not ${canvas.width}x${canvas.height}" }
+        }
+        let d = raster.compute_ssim(canvas, want)
+        let f = std.text.fmt_f64_fixed(d.ssim, 6)
+        let mae = [std.text.fmt_f64_fixed(m, 3) for m in [d.mae_r, d.mae_g, d.mae_b]]
+        std.sys.Stdio.write_out("${k.label}\t${k.frame}\t$f  ${std.text.join(mae, " / ")}  ${d.max_diff}\n")?
+    }
+}
+
+priv fn run(argv: [str]) needs { Qjs, Mc, VideoEnc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { AppError, std.sys.IoError } {
+    let a = parse_args(argv)?
+    if a.words.is_empty() { fail AppError { text: USAGE.clone() } }
+    let cmd = a.words[0].clone()
+    let want: u64 = match cmd {
+        "render" => 3,
+        "still" => 4,
+        "list" | "verify" => 2,
+        _ => fail AppError { text: "unknown command \"$cmd\"\n\n$USAGE" },
+    }
+    if a.words.len() != want { fail AppError { text: "wrong number of arguments for $cmd\n\n$USAGE" } }
+    if want > 2 && a.out.is_empty() { fail AppError { text: "$cmd needs -o <file>" } }
+    let (code, engine) = load_code(a.words[1], a.engine)?
+    let fonts = Fonts.load(a.fonts_dir, engine, a.sans_font)?
+    let js = JsEngine.open(code, engine, fonts.faces)?
+    defer JsEngine.close(move js)
+    match cmd {
+        "render" => run_render(a, js, fonts)?,
+        "still" => run_still(a, js, fonts)?,
+        "list" => run_list(a, js)?,
+        _ => run_verify(a, js, fonts)?,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Qjs, Mc, VideoEnc } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            AppError { text } => { std.sys.Stdio.eprintln("hgb: $text"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("hgb: $path: $kind"); 1 },
+        }
+    }
+}

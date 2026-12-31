@@ -1,0 +1,100 @@
+namespace scene_layout
+
+priv fn full_scene() -> SceneDoc {
+    let d = canvas(1920, 1080)
+    let b = d.add(0, SceneNode {
+        position: Position.Absolute, display: Display.InlineBlock, flex_direction: FlexDirection.Column,
+        flex_wrap: true, justify_content: JustifyContent.SpaceBetween, align_items: AlignItems.FlexEnd,
+        box_sizing: BoxSizing.BorderBox, width: Dim.Percent { v: 50.0 }, height: Dim.Px { v: 7.0 },
+        flex_basis: Dim.Px { v: 8.0 }, max_width: 9.0, left: 10.0, top: 11.0, right: 12.0, bottom: 13.0,
+        flex_grow: 14.0, flex_shrink: 15.0, pad_top: 16.0, pad_right: 17.0, pad_bottom: 18.0, pad_left: 19.0,
+        margin_top: 20.0, margin_right: 21.0, margin_bottom: 22.0, margin_left: 23.0, row_gap: 24.0, col_gap: 25.0,
+        bg_color: 0x01020304, border_width: 26.0, border_color: 0x05060708, border_radius: 27.0, opacity: 0.5,
+        text_color: 0x090A0B0C, font_size: 28.0, font_weight: 600, line_height: 1.5,
+        grad_angle: 29.0, grad_stops: [GradStop { pos: 0.0, color: 1 }, GradStop { pos: 1.0, color: 2 }],
+        shadow: .Some(BoxShadow { dx: 30.0, dy: 31.0, blur: 32.0, spread: 33.0, color: 34 }),
+        transform: .Some(Transform2D { m00: 35.0, m01: 36.0, m10: 37.0, m11: 38.0, tx: 39.0, ty: 40.0 }),
+    })
+    d.text(b, "héllo — ✓")
+    d
+}
+
+test "SIR1 round trip" {
+    let bytes = encode_sir(full_scene())
+    let doc = decode_sir(bytes)?
+    assert doc.width == 1920 && doc.height == 1080 && doc.nodes.len() == 3
+    assert encode_sir(doc) == bytes
+    let n = doc.nodes[1]
+    assert n.width == Dim.Percent { v: 50.0 } && n.height == Dim.Px { v: 7.0 } && n.flex_basis == Dim.Px { v: 8.0 }
+    assert n.pad_left == 19.0 && n.margin_left == 23.0 && n.col_gap == 25.0 && n.font_weight == 600
+    assert n.grad_stops.len() == 2 && n.shadow.is_some() && n.transform.is_some()
+    assert doc.nodes[2].text == "héllo — ✓" && doc.nodes[2].parent == 1
+}
+
+test "SIR1 field offsets follow the contract" {
+    let b = encode_sir(full_scene())
+    // The second record starts after the 20-byte header and one 132-byte node.
+    let at = 20u64 + 132
+    let floats: [(u64, f32); 26] = [
+        (16, 50.0), (20, 7.0), (24, 9.0), (28, 10.0), (32, 11.0), (36, 12.0), (40, 13.0), (44, 14.0), (48, 15.0),
+        (52, 8.0), (56, 16.0), (60, 17.0), (64, 18.0), (68, 19.0), (72, 20.0), (76, 21.0), (80, 22.0), (84, 23.0),
+        (88, 24.0), (92, 25.0), (100, 26.0), (108, 27.0), (112, 0.5), (120, 28.0), (128, 1.5), (132, 29.0),
+    ]
+    for f in floats { assert std.f32.from_bits(std.bytes.load_u32_le(b, at + f.0)) == f.1 }
+    assert std.bytes.load_u32_le(b, at + 96) == 0x01020304
+    assert std.bytes.load_u32_le(b, at + 104) == 0x05060708
+    assert std.bytes.load_u32_le(b, at + 116) == 0x090A0B0C
+    assert std.bytes.load_u16_le(b, at + 124) == 600
+    assert b[at + 15] == 0x23
+}
+
+priv fn error_of(bytes: [u8]) -> Option<LayoutError> { (try decode_sir(bytes)).err() }
+
+test "damaged SIR1 is refused" {
+    let good = encode_sir(full_scene())
+    for n in 0..good.len() { assert error_of(good.view_of()[0..n]).is_some() }
+    let magic = good.clone()
+    magic[0] = 0
+    assert error_of(magic) == .Some(LayoutError.BadMagic)
+    let version = good.clone()
+    version[4] = 2
+    assert error_of(version) == .Some(LayoutError.BadVersion { version: 2 })
+    let trailing = good.clone()
+    trailing.push(0)
+    assert error_of(trailing) == .Some(LayoutError.TrailingBytes { at: good.len() })
+    let parent = good.clone()
+    parent[20 + 132 + 8] = 1
+    assert error_of(parent) == .Some(LayoutError.BadParent { node: 1 })
+    let kind = good.clone()
+    kind[20] = 9
+    assert error_of(kind) == .Some(LayoutError.BadEnum { node: 0 })
+}
+
+test "hash_sir is stable and sees every byte" {
+    let a = encode_sir(full_scene())
+    assert hash_sir(a) == hash_sir(encode_sir(full_scene()))
+    for i in 0..a.len() {
+        let b = a.clone()
+        b[i] = b[i] ^ 1
+        assert hash_sir(b) != hash_sir(a)
+    }
+}
+
+test "Inter measurement matches Chrome" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        assert near(fonts.measure("Hello, Motion", 148.0, 800).to_f64(), 968.656, 0.02)
+        assert near(fonts.measure("  Every pixel is a function\n of the frame number. ", 44.0, 400).to_f64(), 943.469, 0.02)
+        assert near(fonts.measure("wrapped tags", 34.0, 600).to_f64(), 225.203, 0.02)
+        let lines = fonts.wrap("Cards match the height of the tallest one, even when their own text is much shorter than the text beside them.", 32.0, 400, 436.0)
+        assert lines.len() == 5 && lines[3] == "shorter than the text beside"
+        let f = fonts.face(400)
+        // Ascent 40.69 and descent 10.13 round to 41 and 10; the half leading of 6 stays.
+        assert near(f.ascent_px(42.0), 40.688, 0.001) && near(f.descent_px(42.0), 10.131, 0.001)
+        assert near(fonts.baseline(100.0, 42.0, 1.5, 400).to_f64(), 147.0, 0.001)
+        // Half leading rounds down: (162.8 - 179) / 2 = -8.1.
+        assert near(fonts.baseline(170.0, 148.0, 1.1, 800).to_f64(), 304.0, 0.001)
+        // `normal`: the ascent alone.
+        assert near(fonts.baseline(100.0, 42.0, -1.0, 400).to_f64(), 141.0, 0.001)
+    }
+}

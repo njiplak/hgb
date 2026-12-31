@@ -1,0 +1,299 @@
+namespace raster
+
+// `DLR1`, the binary draw list of docs/MOTION_CANVAS_CONTRACT.md section 2. Little-endian.
+
+/// Decodes a whole buffer. Fails on a bad magic or version, an unknown tag, text that isn't UTF-8,
+/// and bytes missing or left over; `at` is the offset of the problem.
+pub fn decode_dlr1(bytes: [u8]) -> DrawList fails { std.Malformed } {
+    let out = DrawList.new()
+    decode_dlr1_into(bytes, mut out)?
+    out
+}
+
+/// Decodes into `out`, replacing what it holds. Its buffers are reused command by command, so
+/// a frame shaped like the last one doesn't allocate (but for changed text over 23 bytes). After
+/// a failure `out` is empty.
+pub fn decode_dlr1_into(bytes: [u8], mut out: DrawList) fails { std.Malformed } {
+    try { decode_cmds(bytes, mut out)? } catch {
+        std.Malformed { at } => {
+            out.clear()
+            fail std.Malformed { at }
+        },
+    }
+}
+
+/// Canvas size from the header.
+pub fn dlr1_size(bytes: [u8]) -> (u32, u32) fails { std.Malformed } {
+    let _ = read_header(bytes)?
+    (std.bytes.load_u32_le(bytes, 8u64), std.bytes.load_u32_le(bytes, 12u64))
+}
+
+/// 64-bit FNV-1a of the buffer: equal frames have equal bytes, so an unchanged hash is a held frame.
+@overflow(wrap)
+pub fn hash_dlr1(bytes: [u8]) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100000001b3u64 }
+    h
+}
+
+priv fn read_header(b: [u8]) -> u64 fails { std.Malformed } {
+    if b.len() < 20u64 { fail std.Malformed { at: b.len() } }
+    if !std.bytes.eq(b[0..4], b"DLR1") { fail std.Malformed { at: 0u64 } }
+    if std.bytes.load_u16_le(b, 4u64) != 1u16 { fail std.Malformed { at: 4u64 } }
+    if std.bytes.load_u16_le(b, 6u64) != 0u16 { fail std.Malformed { at: 6u64 } }
+    std.bytes.load_u32_le(b, 16u64).to_u64()
+}
+
+/// Returns `at` and moves it past `n` bytes that are there.
+@inline
+priv fn need(b: [u8], mut at: u64, n: u64) -> u64 fails { std.Malformed } {
+    let from = at
+    if n > b.len() - from { fail std.Malformed { at: from } }
+    at = from + n
+    from
+}
+
+@inline
+priv fn get_u8(b: [u8], mut at: u64) -> u8 fails { std.Malformed } { b[need(b, mut at, 1u64)?] }
+@inline
+priv fn get_flag(b: [u8], mut at: u64) -> bool fails { std.Malformed } { get_u8(b, mut at)? != 0u8 }
+@inline
+priv fn get_u16(b: [u8], mut at: u64) -> u16 fails { std.Malformed } { std.bytes.load_u16_le(b, need(b, mut at, 2u64)?) }
+@inline
+priv fn get_u32(b: [u8], mut at: u64) -> u32 fails { std.Malformed } { std.bytes.load_u32_le(b, need(b, mut at, 4u64)?) }
+@inline
+priv fn get_f32(b: [u8], mut at: u64) -> f32 fails { std.Malformed } { std.f32.from_bits(get_u32(b, mut at)?) }
+
+/// Reads `n` floats, checked for length before anything is allocated.
+priv fn get_floats(b: [u8], mut at: u64, n: u64, mut out: Vec<f32>) fails { std.Malformed } {
+    let from = need(b, mut at, n * 4u64)?
+    out.clear()
+    out.reserve(n)
+    for i in 0u64..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, from + i * 4u64))) }
+}
+
+priv fn get_stops(b: [u8], mut at: u64, mut out: Vec<GradStop>) fails { std.Malformed } {
+    let n = get_u8(b, mut at)?.to_u64()
+    let from = need(b, mut at, n * 8u64)?
+    out.clear()
+    out.reserve(n)
+    for i in 0u64..n {
+        out.push(GradStop { pos: std.f32.from_bits(std.bytes.load_u32_le(b, from + i * 8u64)), color: std.bytes.load_u32_le(b, from + i * 8u64 + 4u64) })
+    }
+}
+
+/// Buffers of the command a new one replaces.
+priv struct Spare { text: str, stops: Vec<GradStop>, dashes: Vec<f32>, points: Vec<f32> }
+
+priv fn salvage(move c: DrawCmd) -> Spare {
+    let s = Spare { text: "", stops: Vec.new<GradStop>(), dashes: Vec.new<f32>(), points: Vec.new<f32>() }
+    match move c {
+        .TextRun { text, .. } => { s.text = move text },
+        .TextRunEx { text, .. } => { s.text = move text },
+        .FillLinearGradient { stops, .. } => { s.stops = move stops },
+        .FillRadialGradient { stops, .. } => { s.stops = move stops },
+        .StrokeCircle { dashes, .. } => { s.dashes = move dashes },
+        .PathCmd { dashes, points, .. } => { s.dashes = move dashes; s.points = move points },
+        _ => {},
+    }
+    s
+}
+
+priv fn decode_cmds(b: [u8], mut out: DrawList) fails { std.Malformed } {
+    let count = read_header(b)?
+    let at = 20u64
+    // Every command takes at least its tag.
+    if count > b.len() - at { fail std.Malformed { at: 16u64 } }
+    for i in 0u64..count {
+        if i < out.cmds.len() {
+            let old = std.mem.replace(mut out.cmds[i], DrawCmd.PopLayer)
+            let c = decode_cmd(b, mut at, salvage(move old))?
+            out.cmds[i] = move c
+        } else {
+            let c = decode_cmd(b, mut at, salvage(DrawCmd.PopLayer))?
+            out.cmds.push(move c)
+        }
+    }
+    if at != b.len() { fail std.Malformed { at } }
+    out.cmds.truncate(count)
+}
+
+priv fn decode_cmd(b: [u8], mut at: u64, move spare: Spare) -> DrawCmd fails { std.Malformed } {
+    let Spare { text, stops, dashes, points } = move spare
+    let start = at
+    // Fields are read in the order they are written here.
+    match get_u8(b, mut at)? {
+        1u8 => {
+            let opacity = get_f32(b, mut at)?
+            let has_transform = get_flag(b, mut at)?
+            let cx = get_f32(b, mut at)?
+            let cy = get_f32(b, mut at)?
+            let m00 = get_f32(b, mut at)?
+            let m01 = get_f32(b, mut at)?
+            let m10 = get_f32(b, mut at)?
+            let m11 = get_f32(b, mut at)?
+            let tx = get_f32(b, mut at)?
+            let ty = get_f32(b, mut at)?
+            DrawCmd.PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty }
+        },
+        2u8 => DrawCmd.PopLayer,
+        3u8 => {
+            let x = get_f32(b, mut at)?
+            let y = get_f32(b, mut at)?
+            let w = get_f32(b, mut at)?
+            let h = get_f32(b, mut at)?
+            let radius = get_f32(b, mut at)?
+            let dx = get_f32(b, mut at)?
+            let dy = get_f32(b, mut at)?
+            let blur = get_f32(b, mut at)?
+            let spread = get_f32(b, mut at)?
+            let color = get_u32(b, mut at)?
+            DrawCmd.BoxShadow { x, y, w, h, radius, dx, dy, blur, spread, color }
+        },
+        4u8 => {
+            let x = get_f32(b, mut at)?
+            let y = get_f32(b, mut at)?
+            let w = get_f32(b, mut at)?
+            let h = get_f32(b, mut at)?
+            let radius = get_f32(b, mut at)?
+            let color = get_u32(b, mut at)?
+            DrawCmd.FillRect { x, y, w, h, radius, color }
+        },
+        5u8 => {
+            let x = get_f32(b, mut at)?
+            let y = get_f32(b, mut at)?
+            let w = get_f32(b, mut at)?
+            let h = get_f32(b, mut at)?
+            let radius = get_f32(b, mut at)?
+            let angle_deg = get_f32(b, mut at)?
+            get_stops(b, mut at, mut stops)?
+            DrawCmd.FillLinearGradient { x, y, w, h, radius, angle_deg, stops: move stops }
+        },
+        6u8 => {
+            let x = get_f32(b, mut at)?
+            let y = get_f32(b, mut at)?
+            let w = get_f32(b, mut at)?
+            let h = get_f32(b, mut at)?
+            let radius = get_f32(b, mut at)?
+            let border_width = get_f32(b, mut at)?
+            let color = get_u32(b, mut at)?
+            DrawCmd.StrokeRect { x, y, w, h, radius, border_width, color }
+        },
+        7u8 => {
+            let x = get_f32(b, mut at)?
+            let y_baseline = get_f32(b, mut at)?
+            let font_size = get_f32(b, mut at)?
+            let letter_spacing = get_f32(b, mut at)?
+            let font_family = get_u8(b, mut at)?
+            let font_style = get_u8(b, mut at)?
+            let font_weight = get_u16(b, mut at)?
+            let color = get_u32(b, mut at)?
+            let stroke_color = get_u32(b, mut at)?
+            let stroke_width = get_f32(b, mut at)?
+            let stroke_first = get_flag(b, mut at)?
+            let shadow_blur = get_f32(b, mut at)?
+            let shadow_dx = get_f32(b, mut at)?
+            let shadow_dy = get_f32(b, mut at)?
+            let shadow_color = get_u32(b, mut at)?
+            let len = get_u32(b, mut at)?.to_u64()
+            let from = need(b, mut at, len)?
+            let raw: [u8] = b[from..from + len]
+            if !std.bytes.eq(text, raw) {
+                text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { at: bad } => fail std.Malformed { at: from + bad } }
+            }
+            DrawCmd.TextRunEx {
+                x, y_baseline, font_size, letter_spacing, font_family, font_style, font_weight, color, stroke_color, stroke_width,
+                stroke_first, shadow_blur, shadow_dx, shadow_dy, shadow_color, text: move text,
+            }
+        },
+        8u8 => {
+            let x = get_f32(b, mut at)?
+            let y = get_f32(b, mut at)?
+            let w = get_f32(b, mut at)?
+            let h = get_f32(b, mut at)?
+            let radius = get_f32(b, mut at)?
+            let is_circle = get_flag(b, mut at)?
+            let cx0 = get_f32(b, mut at)?
+            let cy0 = get_f32(b, mut at)?
+            let r0 = get_f32(b, mut at)?
+            let cx1 = get_f32(b, mut at)?
+            let cy1 = get_f32(b, mut at)?
+            let r1 = get_f32(b, mut at)?
+            get_stops(b, mut at, mut stops)?
+            DrawCmd.FillRadialGradient { x, y, w, h, radius, is_circle, cx0, cy0, r0, cx1, cy1, r1, stops: move stops }
+        },
+        9u8 => {
+            let cx = get_f32(b, mut at)?
+            let cy = get_f32(b, mut at)?
+            let rx = get_f32(b, mut at)?
+            let ry = get_f32(b, mut at)?
+            let start_angle_deg = get_f32(b, mut at)?
+            let end_angle_deg = get_f32(b, mut at)?
+            let closed = get_flag(b, mut at)?
+            let color = get_u32(b, mut at)?
+            let shadow_blur = get_f32(b, mut at)?
+            let shadow_dx = get_f32(b, mut at)?
+            let shadow_dy = get_f32(b, mut at)?
+            let shadow_color = get_u32(b, mut at)?
+            DrawCmd.FillCircle { cx, cy, rx, ry, start_angle_deg, end_angle_deg, closed, color, shadow_blur, shadow_dx, shadow_dy, shadow_color }
+        },
+        10u8 => {
+            let cx = get_f32(b, mut at)?
+            let cy = get_f32(b, mut at)?
+            let rx = get_f32(b, mut at)?
+            let ry = get_f32(b, mut at)?
+            let start_angle_deg = get_f32(b, mut at)?
+            let end_angle_deg = get_f32(b, mut at)?
+            let closed = get_flag(b, mut at)?
+            let line_cap = get_u8(b, mut at)?
+            let line_width = get_f32(b, mut at)?
+            let color = get_u32(b, mut at)?
+            let shadow_blur = get_f32(b, mut at)?
+            let shadow_dx = get_f32(b, mut at)?
+            let shadow_dy = get_f32(b, mut at)?
+            let shadow_color = get_u32(b, mut at)?
+            let n = get_u8(b, mut at)?.to_u64()
+            get_floats(b, mut at, n, mut dashes)?
+            DrawCmd.StrokeCircle {
+                cx, cy, rx, ry, start_angle_deg, end_angle_deg, closed, line_cap, line_width, color, dashes: move dashes,
+                shadow_blur, shadow_dx, shadow_dy, shadow_color,
+            }
+        },
+        11u8 => {
+            let flags = get_u8(b, mut at)?
+            let line_cap = get_u8(b, mut at)?
+            let line_join = get_u8(b, mut at)?
+            let dash_count = get_u8(b, mut at)?.to_u64()
+            let fill_color = get_u32(b, mut at)?
+            let stroke_color = get_u32(b, mut at)?
+            let line_width = get_f32(b, mut at)?
+            let arrow_size = get_f32(b, mut at)?
+            let shadow_blur = get_f32(b, mut at)?
+            let shadow_dx = get_f32(b, mut at)?
+            let shadow_dy = get_f32(b, mut at)?
+            let shadow_color = get_u32(b, mut at)?
+            let point_count = get_u32(b, mut at)?.to_u64()
+            get_floats(b, mut at, dash_count, mut dashes)?
+            get_floats(b, mut at, point_count * 2u64, mut points)?
+            DrawCmd.PathCmd {
+                flags, line_cap, line_join, fill_color, stroke_color, line_width, arrow_size,
+                shadow_blur, shadow_dx, shadow_dy, shadow_color, dashes: move dashes, points: move points,
+            }
+        },
+        12u8 => {
+            let x = get_f32(b, mut at)?
+            let y = get_f32(b, mut at)?
+            let w = get_f32(b, mut at)?
+            let h = get_f32(b, mut at)?
+            let radius = get_f32(b, mut at)?
+            DrawCmd.PushClipRect { x, y, w, h, radius }
+        },
+        13u8 => DrawCmd.PopClip,
+        14u8 => {
+            let radius = get_f32(b, mut at)?
+            DrawCmd.PushBlur { radius }
+        },
+        15u8 => DrawCmd.PopBlur,
+        _ => fail std.Malformed { at: start },
+    }
+}

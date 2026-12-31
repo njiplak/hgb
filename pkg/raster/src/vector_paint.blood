@@ -1,0 +1,780 @@
+namespace raster
+
+// Painters for the Motion Canvas commands: text with outlines and glows, circles, paths, radial
+// gradients, and the blurs behind them.
+
+/// A canvas-style shadow: blurred by a Gaussian of sigma `blur / 2`, offset, in one colour.
+@derive(Copy)
+priv struct Glow { blur: f32, dx: f32, dy: f32, color: u32 }
+
+@derive(Copy)
+priv struct TextSpec { x: f32, y: f32, size: f32, spacing: f32, face: u64, fill: u32, stroke: u32, stroke_width: f32, stroke_first: bool }
+
+@derive(Copy)
+priv struct ArcSpec { cx: f32, cy: f32, rx: f32, ry: f32, start: f32, end: f32, closed: bool }
+
+@derive(Copy)
+priv struct PathSpec { ox: f32, oy: f32, flags: u8, cap: u8, join: u8, fill: u32, stroke: u32, width: f32, arrow: f32 }
+
+@derive(Copy)
+priv struct RadialGrad { cx0: f32, cy0: f32, r0: f32, cx1: f32, cy1: f32, r1: f32 }
+
+/// Edges `from..to` of the current shape, painted in one colour.
+@derive(Copy)
+priv struct Part { from: u64, to: u64, color: u32 }
+
+/// Cells of `k` x `k` pixels, the first at `(x0, y0)`. Wide blurs run on coarse cells: past a few
+/// cells of sigma nothing finer is left to see.
+@derive(Copy)
+priv struct Grid { x0: i64, y0: i64, k: u64, w: u64, h: u64 }
+
+/// A blurred silhouette, found again by a hash of all that went into it.
+priv struct GlowMask { key: u64, grid: Grid, data: Vec<u8> }
+
+priv struct VectorPainter {
+    geom: Geom,
+    parts: Vec<Part>,
+    mask: Vec<u8>,
+    /// Silhouette of a run of text at full resolution.
+    text: Vec<u8>,
+    glows: Vec<GlowMask>,
+    next_glow: u64,
+    a: Vec<f32>,
+    b: Vec<f32>,
+    sum: Vec<f32>,
+    low: Vec<u32>,
+    low4: Vec<f32>,
+    stops: Vec<GradStop>,
+}
+
+priv const MAX_GLOWS: u64 = 64u64
+priv const MAX_SIGMA: f32 = 300.0
+
+priv fn new_vector_painter() -> VectorPainter {
+    VectorPainter {
+        geom: new_geom(), parts: Vec.new<Part>(), mask: Vec.new<u8>(), text: Vec.new<u8>(),
+        glows: Vec.new<GlowMask>(), next_glow: 0u64,
+        a: Vec.new<f32>(), b: Vec.new<f32>(), sum: Vec.new<f32>(), low: Vec.new<u32>(), low4: Vec.new<f32>(),
+        stops: Vec.new<GradStop>(),
+    }
+}
+
+@inline
+priv fn visible(color: u32) -> bool { (color & 255u32) != 0u32 }
+
+priv fn Glow.shows(g: Glow) -> bool {
+    visible(g.color) && (g.blur > 0.0 || g.dx != 0.0 || g.dy != 0.0) && std.f32.is_finite(g.blur) && std.f32.is_finite(g.dx) && std.f32.is_finite(g.dy)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shapes
+// ---------------------------------------------------------------------------------------------
+
+priv fn begin_shape(mut v: VectorPainter) {
+    v.geom.edges.clear()
+    v.geom.run.clear()
+    v.parts.clear()
+}
+
+/// Makes the edges since `from` a part of the shape.
+priv fn end_part(mut v: VectorPainter, from: u64, color: u32) {
+    let to = v.geom.edges.len()
+    if to > from { v.parts.push(Part { from, to, color }) }
+}
+
+/// Paints the shape's shadow, then its parts.
+priv fn paint_shape(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, glow: Glow) {
+    if v.parts.len() == 0u64 { return }
+    if glow.shows() { shape_glow(mut v, mut dst, k, glow) }
+    for i in 0u64..v.parts.len() {
+        let p = v.parts[i]
+        paint_part(mut v, mut dst, k, p)
+    }
+}
+
+priv fn paint_part(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, p: Part) {
+    let (bx0, by0, bx1, by1) = edge_box(v.geom.edges, p.from, p.to)
+    let x0 = clip_in(std.f32.floor(bx0), k.x0, k.x1)
+    let x1 = clip_in(std.f32.ceil(bx1), k.x0, k.x1)
+    let y0 = clip_in(std.f32.floor(by0), k.y0, k.y1)
+    let y1 = clip_in(std.f32.ceil(by1), k.y0, k.y1)
+    if x1 <= x0 || y1 <= y0 { return }
+    let w = x1 - x0
+    let src = premul(p.color)
+    let stride = dst.width.to_u64()
+    cover_build(mut v.geom, p.from, p.to, 1.0, 0.0 - x0.to_f32(), 0.0 - y0.to_f32(), w, y1 - y0)
+    if v.mask.len() < w { v.mask = Vec.filled<u8>(w, 0u8) }
+    for y in y0..y1 {
+        let (a, b) = cover_row(mut v.geom, y - y0, mut v.mask)
+        if b > a { blend_mask(mut dst.pixels, (y * stride + x0 + a) * 4u64, src, v.mask[a..b]) }
+    }
+}
+
+/// Start and clockwise sweep in radians. Anything but a full turn or more wraps into 0..360, as
+/// canvas arcs do.
+priv fn arc_range(a: ArcSpec) -> (f32, f32, bool) {
+    let d = a.end - a.start
+    let start = a.start * std.f32.PI / 180.0
+    if std.f32.abs(d) >= 359.9999 { return (start, std.f32.TAU, true) }
+    (start, std.f32.rem_euclid(d, 360.0) * std.f32.PI / 180.0, false)
+}
+
+/// Puts an ellipse, slice, chord or arc in `geom.run`; true when the run is closed.
+priv fn arc_run(mut v: VectorPainter, a: ArcSpec) -> bool {
+    if !(a.rx >= 0.0) || !(a.ry >= 0.0) || !std.f32.is_finite(a.start) || !std.f32.is_finite(a.end) { return false }
+    let (start, sweep, full) = arc_range(a)
+    if sweep > 0.0 { arc_points(mut v.geom.run, a.cx, a.cy, a.rx, a.ry, start, sweep) }
+    if !full && a.closed { add_point(mut v.geom.run, a.cx, a.cy) }
+    if full { close_run(mut v.geom.run) }
+    full || a.closed
+}
+
+priv fn paint_disc(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, a: ArcSpec, color: u32, glow: Glow) {
+    if !visible(color) { return }
+    begin_shape(mut v)
+    let _ = arc_run(mut v, a)
+    fill_run(v.geom.run, mut v.geom.edges)
+    end_part(mut v, 0u64, color)
+    paint_shape(mut v, mut dst, k, glow)
+}
+
+priv fn paint_ring(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, a: ArcSpec, cap: u8, width: f32, color: u32, dashes: [f32], glow: Glow) {
+    if !visible(color) || !(width > 0.0) || !std.f32.is_finite(width) { return }
+    begin_shape(mut v)
+    let closed = arc_run(mut v, a)
+    stroke_path(mut v.geom, closed, dashes, width * 0.5, cap, cap, cap, JOIN_MITER)
+    end_part(mut v, 0u64, color)
+    paint_shape(mut v, mut dst, k, glow)
+}
+
+priv fn paint_path(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, p: PathSpec, dashes: [f32], points: [f32], glow: Glow) {
+    begin_shape(mut v)
+    for i in 0u64..points.len() / 2u64 { add_point(mut v.geom.run, points[i * 2u64] + p.ox, points[i * 2u64 + 1u64] + p.oy) }
+    let closed = (p.flags & PATH_CLOSED) != 0u8
+    if closed { close_run(mut v.geom.run) }
+    let stroke_first = (p.flags & PATH_STROKE_FIRST) != 0u8
+    let filled = visible(p.fill)
+    if filled && !stroke_first {
+        fill_run(v.geom.run, mut v.geom.edges)
+        end_part(mut v, 0u64, p.fill)
+    }
+    // The fill needs the whole line, so with the stroke first its outline goes in now, to be
+    // listed after the stroke.
+    let early = v.geom.edges.len()
+    if filled && stroke_first { fill_run(v.geom.run, mut v.geom.edges) }
+    let stroke_from = v.geom.edges.len()
+    let arrow_from = stroke_from
+    if visible(p.stroke) {
+        let starts = (p.flags & PATH_START_ARROW) != 0u8 && p.arrow > 0.0
+        let ends = (p.flags & PATH_END_ARROW) != 0u8 && p.arrow > 0.0
+        let size = 0.0f32
+        let tip0 = Pt { x: 0.0, y: 0.0 }
+        let tip1 = tip0
+        let d0 = Dir { x: 1.0, y: 0.0, len: 0.0 }
+        let d1 = d0
+        let hw = if p.width > 0.0 && std.f32.is_finite(p.width) { p.width * 0.5 } else { 0.0f32 }
+        if (starts || ends) && v.geom.run.len() > 1u64 {
+            let length = 0.0f32
+            for i in 1u64..v.geom.run.len() { length = length + dir_between(v.geom.run[i - 1u64], v.geom.run[i]).len }
+            size = std.f32.min(length * 0.5, p.arrow)
+            // Half the arrow, as Motion Canvas cuts it, or more for lines so thick that their end
+            // would stick out of the head.
+            let cut = std.f32.min(std.f32.max(size * 0.5, hw * 1.05), size * 0.98)
+            if starts && closed { tip0 = v.geom.run[0]; d0 = dir_between(tip0, v.geom.run[1]) }
+            if ends && closed { tip1 = v.geom.run[0]; d1 = dir_between(tip1, v.geom.run[v.geom.run.len() - 1u64]) }
+            if starts && !closed {
+                d0 = trim_start(mut v.geom.run, cut)
+                let q = v.geom.run[0]
+                tip0 = Pt { x: q.x - d0.x * cut, y: q.y - d0.y * cut }
+            }
+            if ends && !closed {
+                d1 = trim_end(mut v.geom.run, cut)
+                let q = v.geom.run[v.geom.run.len() - 1u64]
+                tip1 = Pt { x: q.x - d1.x * cut, y: q.y - d1.y * cut }
+            }
+        }
+        if hw > 0.0 {
+            let cap0 = if starts && size > 0.0 { CAP_BUTT } else { p.cap }
+            let cap1 = if ends && size > 0.0 { CAP_BUTT } else { p.cap }
+            stroke_path(mut v.geom, closed, dashes, hw, p.cap, cap0, cap1, p.join)
+        }
+        arrow_from = v.geom.edges.len()
+        if size > 0.001 {
+            if starts { arrow_edges(mut v.geom.edges, tip0, d0, size) }
+            if ends { arrow_edges(mut v.geom.edges, tip1, d1, size) }
+        }
+    }
+    if filled && stroke_first {
+        // Heads go over the fill even when the line goes under it.
+        let end = v.geom.edges.len()
+        if arrow_from > stroke_from { v.parts.push(Part { from: stroke_from, to: arrow_from, color: p.stroke }) }
+        if stroke_from > early { v.parts.push(Part { from: early, to: stroke_from, color: p.fill }) }
+        if end > arrow_from { v.parts.push(Part { from: arrow_from, to: end, color: p.stroke }) }
+    } else {
+        end_part(mut v, stroke_from, p.stroke)
+    }
+    paint_shape(mut v, mut dst, k, glow)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+
+/// Generous box of a run of text: letters may lean out of their advance and past the ascent.
+priv fn text_box(mut atlas: FontAtlas, x: f32, y: f32, size: f32, spacing: f32, face: u64, stroke: f32, text: str) -> (f32, f32, f32, f32) {
+    let w = atlas.measure_face(text, size, spacing, face)
+    let pad = std.f32.max(stroke, 0.0) * 0.5 + 1.0
+    (x + std.f32.min(w, 0.0) - size * 0.6 - pad, y - size * 1.5 - pad, x + std.f32.max(w, 0.0) + size * 0.6 + pad, y + size * 0.7 + pad)
+}
+
+priv fn paint_text(mut v: VectorPainter, mut atlas: FontAtlas, mut dst: Canvas, k: PixelClip, t: TextSpec, glow: Glow, text: str) {
+    let stroked = visible(t.stroke) && t.stroke_width > 0.0
+    if (!stroked && !visible(t.fill)) || !(t.size > 0.0) { return }
+    if glow.shows() { text_glow(mut v, mut atlas, mut dst, k, t, stroked, glow, text) }
+    if stroked && t.stroke_first { text_outline(mut v, mut atlas, mut dst, k, t, text) }
+    draw_text(mut atlas, mut dst, k, t.x, t.y, t.size, t.spacing, t.face, 0.0, t.fill, text)
+    if stroked && !t.stroke_first { text_outline(mut v, mut atlas, mut dst, k, t, text) }
+}
+
+priv fn text_outline(mut v: VectorPainter, mut atlas: FontAtlas, mut dst: Canvas, k: PixelClip, t: TextSpec, text: str) {
+    if (t.stroke & 255u32) == 255u32 {
+        draw_text(mut atlas, mut dst, k, t.x, t.y, t.size, t.spacing, t.face, t.stroke_width, t.stroke, text)
+        return
+    }
+    // See-through outlines of neighbours must not add up where they meet.
+    let (bx0, by0, bx1, by1) = text_box(mut atlas, t.x, t.y, t.size, t.spacing, t.face, t.stroke_width, text)
+    let x0 = clip_in(std.f32.floor(bx0), k.x0, k.x1)
+    let x1 = clip_in(std.f32.ceil(bx1), k.x0, k.x1)
+    let y0 = clip_in(std.f32.floor(by0), k.y0, k.y1)
+    let y1 = clip_in(std.f32.ceil(by1), k.y0, k.y1)
+    if x1 <= x0 || y1 <= y0 { return }
+    let w = x1 - x0
+    clear_silhouette(mut v.text, w * (y1 - y0))
+    place_run(mut atlas, t.x, t.y, t.size, t.spacing, t.face, t.stroke_width, false, text)
+    add_silhouette(mut v.text, atlas, x0.to_i64(), y0.to_i64(), w, y1 - y0)
+    let src = premul(t.stroke)
+    for j in 0u64..y1 - y0 {
+        blend_mask(mut dst.pixels, ((y0 + j) * dst.width.to_u64() + x0) * 4u64, src, v.text[j * w..(j + 1u64) * w])
+    }
+}
+
+priv fn clear_silhouette(mut m: Vec<u8>, n: u64) {
+    if m.len() < n { m = Vec.filled<u8>(n, 0u8) } else { std.slice.fill<u8>(mut m[0..n], 0u8) }
+}
+
+/// Merges the placed glyphs into a `w` x `h` mask at `(x0, y0)`.
+priv fn add_silhouette(mut m: [u8], atlas: FontAtlas, x0: i64, y0: i64, w: u64, h: u64) {
+    let cov: [u8] = atlas.coverage
+    for p in atlas.placed {
+        let gx = p.x - x0
+        let gy = p.y - y0
+        let a = std.num.max(0i64 - gx, 0i64)
+        let b = std.num.min(p.g.w.to_i64(), w.to_i64() - gx)
+        let j = std.num.max(0i64 - gy, 0i64)
+        let end = std.num.min(p.g.h.to_i64(), h.to_i64() - gy)
+        if b <= a { continue }
+        while j < end {
+            let from = p.g.at + (j * p.g.w.to_i64() + a).to_u64()
+            let to = ((gy + j) * w.to_i64() + gx + a).to_u64()
+            for i in 0u64..(b - a).to_u64() {
+                if cov[from + i] > m[to + i] { m[to + i] = cov[from + i] }
+            }
+            j = j + 1i64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gaussian blur: three passes of a box with fractional ends, so sigma can change smoothly
+// ---------------------------------------------------------------------------------------------
+
+/// Box of `2 r + 1` cells plus `a` of the next one on either side, on cells of `k` pixels; three
+/// passes reach less than `pad` cells.
+@derive(Copy)
+priv struct BlurFit { k: u64, r: u64, a: f32, pad: u64 }
+
+/// How far a blur of `sigma` reaches, in pixels.
+priv fn glow_reach(sigma: f32) -> f32 { std.f32.clamp(sigma, 0.0, MAX_SIGMA) * 3.0 + 4.0 }
+
+priv fn blur_fit(sigma: f32) -> BlurFit {
+    if !(sigma > 0.05) { return BlurFit { k: 1u64, r: 0u64, a: 0.0, pad: 1u64 } }
+    let k = 1u64
+    while sigma / k.to_f32() >= 6.0 { k = k * 2u64 }
+    let s = sigma / k.to_f32()
+    // Going down to cells and back up blurs a little by itself.
+    let var = (s * s - if k > 1u64 { 0.25f32 } else { 0.0f32 }) / 3.0
+    let r = 0u64
+    while ((r + 1u64) * (r + 2u64)).to_f32() / 3.0 <= var { r = r + 1u64 }
+    let f = r.to_f32()
+    let a = (2.0 * f + 1.0) * (var - f * (f + 1.0) / 3.0) / (2.0 * ((f + 1.0) * (f + 1.0) - var))
+    BlurFit { k, r, a, pad: 3u64 * (r + 1u64) + 1u64 }
+}
+
+/// Blurs `w` x `h` cells of `ch` channels in `a`; `b` and `sum` are scratch.
+priv fn gauss(mut a: [f32], mut b: [f32], mut sum: Vec<f32>, w: u64, h: u64, ch: u64, f: BlurFit) {
+    if f.r == 0u64 && f.a <= 0.0 { return }
+    box_pass(a, mut b, mut sum, w * ch, h, f)
+    box_pass(b, mut a, mut sum, w * ch, h, f)
+    box_pass(a, mut b, mut sum, w * ch, h, f)
+    turn(b, mut a, w, h, ch)
+    box_pass(a, mut b, mut sum, h * ch, w, f)
+    box_pass(b, mut a, mut sum, h * ch, w, f)
+    box_pass(a, mut b, mut sum, h * ch, w, f)
+    turn(b, mut a, h, w, ch)
+}
+
+priv fn turn(src: [f32], mut dst: [f32], w: u64, h: u64, ch: u64) {
+    if ch == 1u64 { transpose(src, mut dst, w, h); return }
+    for y in 0u64..h {
+        for x in 0u64..w {
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(src, (y * w + x) * 4u64), mut dst, (x * h + y) * 4u64)
+        }
+    }
+}
+
+/// One box down every column of rows `n` long, whole rows at a time.
+@overflow(wrap)
+priv fn box_pass(src: [f32], mut dst: [f32], mut sum: Vec<f32>, n: u64, h: u64, f: BlurFit) {
+    sum.clear()
+    for _ in 0u64..n { sum.push(0.0) }
+    let r = f.r
+    for y in 0u64..std.num.min(r, h) { add_row(mut sum, src[y * n..(y + 1u64) * n], 1.0) }
+    let k = 1.0 / (2.0 * r.to_f32() + 1.0 + 2.0 * f.a)
+    let kv = std.simd.f32x4.splat(k)
+    for y in 0u64..h {
+        if y + r < h { add_row(mut sum, src[(y + r) * n..(y + r + 1u64) * n], 1.0) }
+        let out = y * n
+        let i = 0u64
+        while i + 4u64 <= n {
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, i) * kv, mut dst, out + i)
+            i = i + 4u64
+        }
+        while i < n { dst[out + i] = sum[i] * k; i = i + 1u64 }
+        if y > r { add_row(mut dst[out..out + n], src[(y - r - 1u64) * n..(y - r) * n], f.a * k) }
+        if y + r + 1u64 < h { add_row(mut dst[out..out + n], src[(y + r + 1u64) * n..(y + r + 2u64) * n], f.a * k) }
+        if y >= r { add_row(mut sum, src[(y - r) * n..(y - r + 1u64) * n], -1.0) }
+    }
+}
+
+priv fn grow_blur(mut v: VectorPainter, n: u64) {
+    if v.a.len() < n { v.a = Vec.filled<f32>(n, 0.0) }
+    if v.b.len() < n { v.b = Vec.filled<f32>(n, 0.0) }
+}
+
+/// The cells a blur needs to show inside `k` what `(x0, y0)..(x1, y1)` casts at the glow's offset.
+priv fn glow_grid(x0: f32, y0: f32, x1: f32, y1: f32, k: PixelClip, g: Glow, f: BlurFit) -> Option<Grid> {
+    let reach = glow_reach(g.blur * 0.5)
+    let ax = std.f32.max(x0, k.x0.to_f32() - g.dx - reach)
+    let ay = std.f32.max(y0, k.y0.to_f32() - g.dy - reach)
+    let bx = std.f32.min(x1, k.x1.to_f32() - g.dx + reach)
+    let by = std.f32.min(y1, k.y1.to_f32() - g.dy + reach)
+    if !(bx > ax) || !(by > ay) || k.x1 <= k.x0 || k.y1 <= k.y0 { return .None }
+    let s = f.k.to_f32()
+    let cx = std.f32.floor(ax / s)
+    let cy = std.f32.floor(ay / s)
+    .Some(Grid {
+        x0: (cx.to_i64() - f.pad.to_i64()) * f.k.to_i64(), y0: (cy.to_i64() - f.pad.to_i64()) * f.k.to_i64(), k: f.k,
+        w: (std.f32.ceil(bx / s) - cx).to_u64() + 2u64 * f.pad, h: (std.f32.ceil(by / s) - cy).to_u64() + 2u64 * f.pad,
+    })
+}
+
+@inline(always) @overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 0x9e3779b97f4a7c15u64
+    v ^ (v >> 29u64)
+}
+
+@inline
+priv fn mix2(h: u64, a: f32, b: f32) -> u64 { mix(h, (std.f32.to_bits(a).to_u64() << 32u64) | std.f32.to_bits(b).to_u64()) }
+
+priv fn mix_grid(h: u64, g: Grid, blur: f32) -> u64 {
+    mix2(mix(mix(mix(mix(h, g.x0.to_u64()), g.y0.to_u64()), g.w), g.h), blur, 0.0)
+}
+
+priv fn find_glow(v: VectorPainter, key: u64) -> Option<u64> {
+    for i in 0u64..v.glows.len() { if v.glows[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Blurs the cells in `v.a` and files them under `key`.
+priv fn finish_glow(mut v: VectorPainter, key: u64, g: Grid, f: BlurFit) -> u64 {
+    gauss(mut v.a, mut v.b, mut v.sum, g.w, g.h, 1u64, f)
+    let n = g.w * g.h
+    let slot = v.glows.len()
+    if slot < MAX_GLOWS {
+        v.glows.push(GlowMask { key, grid: g, data: Vec.with_capacity<u8>(n) })
+    } else {
+        slot = v.next_glow
+        v.next_glow = (slot + 1u64) % MAX_GLOWS
+        let data = std.mem.take(mut v.glows[slot].data)
+        data.clear()
+        v.glows[slot] = GlowMask { key, grid: g, data: move data }
+    }
+    for i in 0u64..n { v.glows[slot].data.push(cov8(v.a[i]).to_u8()) }
+    slot
+}
+
+/// The shadow of the current shape, all parts together. It is as strong as its own colour, however
+/// see-through the shape is: in `DLR1` that alpha is already part of the colour.
+priv fn shape_glow(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, glow: Glow) {
+    let f = blur_fit(std.f32.min(glow.blur * 0.5, MAX_SIGMA))
+    let (x0, y0, x1, y1) = edge_box(v.geom.edges, 0u64, v.geom.edges.len())
+    let .Some(g) = glow_grid(x0, y0, x1, y1, k, glow, f) else { return }
+    let key = mix_grid(1u64, g, glow.blur)
+    for p in v.parts { key = mix(mix(key, p.from), p.to) }
+    for e in v.geom.edges { key = mix2(mix2(key, e.x0, e.y0), e.x1, e.y1) }
+    if find_glow(v, key) is .Some(slot) { draw_glow(mut v, slot, mut dst, k, glow); return }
+    let n = g.w * g.h
+    grow_blur(mut v, n)
+    std.slice.fill<f32>(mut v.a[0..n], 0.0)
+    if v.mask.len() < g.w { v.mask = Vec.filled<u8>(g.w, 0u8) }
+    let s = 1.0 / g.k.to_f32()
+    for i in 0u64..v.parts.len() {
+        let p = v.parts[i]
+        let alpha = 1.0f32 / 255.0
+        cover_build(mut v.geom, p.from, p.to, s, 0.0 - g.x0.to_f32() * s, 0.0 - g.y0.to_f32() * s, g.w, g.h)
+        for y in 0u64..g.h {
+            let (a, b) = cover_row(mut v.geom, y, mut v.mask)
+            for x in a..b {
+                let c = v.mask[x].to_f32() * alpha
+                let at = y * g.w + x
+                v.a[at] = c + v.a[at] * (1.0 - c)
+            }
+        }
+    }
+    let slot = finish_glow(mut v, key, g, f)
+    draw_glow(mut v, slot, mut dst, k, glow)
+}
+
+priv fn text_glow(mut v: VectorPainter, mut atlas: FontAtlas, mut dst: Canvas, k: PixelClip, t: TextSpec, stroked: bool, glow: Glow, text: str) {
+    let f = blur_fit(std.f32.min(glow.blur * 0.5, MAX_SIGMA))
+    let (x0, y0, x1, y1) = text_box(mut atlas, t.x, t.y, t.size, t.spacing, t.face, if stroked { t.stroke_width } else { 0.0f32 }, text)
+    let .Some(g) = glow_grid(x0, y0, x1, y1, k, glow, f) else { return }
+    let key = mix_grid(2u64, g, glow.blur)
+    key = mix2(mix2(key, t.x, t.y), t.size, t.spacing)
+    key = mix2(mix(key, t.face), if stroked { t.stroke_width } else { 0.0f32 }, 0.0)
+    key = mix(key, if visible(t.fill) { 1u64 } else { 0u64 })
+    for ch in text.chars() { let code: u32 = ch; key = mix(key, code.to_u64()) }
+    if find_glow(v, key) is .Some(slot) { draw_glow(mut v, slot, mut dst, k, glow); return }
+    // The letters keep clear of the padding, so that is left out of the silhouette.
+    let iw = g.w - 2u64 * f.pad
+    let ih = g.h - 2u64 * f.pad
+    let pw = iw * g.k
+    let ph = ih * g.k
+    let px = g.x0 + (f.pad * g.k).to_i64()
+    let py = g.y0 + (f.pad * g.k).to_i64()
+    clear_silhouette(mut v.text, pw * ph)
+    if visible(t.fill) {
+        place_run(mut atlas, t.x, t.y, t.size, t.spacing, t.face, 0.0, false, text)
+        add_silhouette(mut v.text, atlas, px, py, pw, ph)
+    }
+    if stroked {
+        place_run(mut atlas, t.x, t.y, t.size, t.spacing, t.face, t.stroke_width, false, text)
+        add_silhouette(mut v.text, atlas, px, py, pw, ph)
+    }
+    let n = g.w * g.h
+    grow_blur(mut v, n)
+    std.slice.fill<f32>(mut v.a[0..n], 0.0)
+    let unit = 1.0 / (255.0 * (g.k * g.k).to_f32())
+    for y in 0u64..ph {
+        let row = (y / g.k + f.pad) * g.w + f.pad
+        for x in 0u64..iw {
+            let sum = 0u32
+            for i in 0u64..g.k { sum = sum + v.text[y * pw + x * g.k + i].to_u32() }
+            if sum != 0u32 { v.a[row + x] = v.a[row + x] + sum.to_f32() * unit }
+        }
+    }
+    let slot = finish_glow(mut v, key, g, f)
+    draw_glow(mut v, slot, mut dst, k, glow)
+}
+
+/// Blends a glow at its offset, interpolating between cells.
+@overflow(wrap)
+priv fn draw_glow(mut v: VectorPainter, slot: u64, mut dst: Canvas, k: PixelClip, glow: Glow) {
+    let g = v.glows[slot].grid
+    let data: [u8] = v.glows[slot].data
+    let src = premul(glow.color)
+    let left = g.x0.to_f32() + glow.dx
+    let top = g.y0.to_f32() + glow.dy
+    let cell = g.k.to_f32()
+    let xa = clip_in(std.f32.floor(left), k.x0, k.x1)
+    let xb = clip_in(std.f32.ceil(left + (g.w * g.k).to_f32()), k.x0, k.x1)
+    if xb <= xa { return }
+    let n = xb - xa
+    if v.mask.len() < n { v.mask = Vec.filled<u8>(n, 0u8) }
+    // One row of cells, 8.8 fixed point, with an empty one before and two after.
+    v.low.clear()
+    for _ in 0u64..g.w + 3u64 { v.low.push(0u32) }
+    let first = std.f32.max(((xa.to_f32() + 0.5 - left) / cell + 0.5) * 65536.0, 0.0).to_u64()
+    let step = 65536u64 / g.k
+    let stride = dst.width.to_u64()
+    for y in clip_in(std.f32.floor(top), k.y0, k.y1)..clip_in(std.f32.ceil(top + (g.h * g.k).to_f32()), k.y0, k.y1) {
+        let fy = std.f32.max((y.to_f32() + 0.5 - top) / cell + 0.5, 0.0)
+        // Row numbers from 1, so 0 and `h + 1` are empty.
+        let iy = fy.to_u64()
+        let wy = ((fy - iy.to_f32()) * 256.0).to_u32()
+        let any = 0u32
+        for i in 0u64..g.w {
+            let a = if iy >= 1u64 && iy <= g.h { data[(iy - 1u64) * g.w + i].to_u32() } else { 0u32 }
+            let b = if iy < g.h { data[iy * g.w + i].to_u32() } else { 0u32 }
+            let c = a * (256u32 - wy) + b * wy
+            any = any | c
+            v.low[i + 1u64] = c
+        }
+        if any == 0u32 { continue }
+        let pos = first
+        for i in 0u64..n {
+            let at = pos >> 16u64
+            let f = ((pos >> 8u64) & 255u64).to_u32()
+            v.mask[i] = ((v.low[at] * (256u32 - f) + v.low[at + 1u64] * f + 32768u32) >> 16u32).to_u8()
+            pos = pos + step
+        }
+        blend_mask(mut dst.pixels, (y * stride + xa) * 4u64, src, v.mask[0..n])
+    }
+}
+
+/// Blurs surface `s`, whose corner is at `(bx, by)` of the target, and blends it.
+@overflow(wrap)
+priv fn blur_surface(mut v: VectorPainter, mut dst: Canvas, k: PixelClip, s: Canvas, bx: f32, by: f32, sigma: f32) {
+    let f = blur_fit(sigma)
+    let cell = f.k.to_f32()
+    let cx = std.f32.floor(bx / cell)
+    let cy = std.f32.floor(by / cell)
+    let sw = s.width.to_u64()
+    let sh = s.height.to_u64()
+    let w = (std.f32.ceil((bx + sw.to_f32()) / cell) - cx).to_u64() + 2u64 * f.pad
+    let h = (std.f32.ceil((by + sh.to_f32()) / cell) - cy).to_u64() + 2u64 * f.pad
+    // Where the surface starts, counted from the corner of the cells.
+    let sx = (bx - cx * cell).to_u64() + f.pad * f.k
+    let sy = (by - cy * cell).to_u64() + f.pad * f.k
+    let n = w * h * 4u64
+    grow_blur(mut v, n)
+    std.slice.fill<f32>(mut v.a[0..n], 0.0)
+    let unit = std.simd.f32x4.splat(1.0 / (f.k * f.k).to_f32())
+    let shifts = std.simd.u32x4.from_array([0u32, 8u32, 16u32, 24u32])
+    let low8 = std.simd.u32x4.splat(255u32)
+    for y in 0u64..sh {
+        let row = (y + sy) / f.k * w
+        for x in 0u64..sw {
+            let p = std.bytes.load_u32_le(s.pixels, (y * sw + x) * 4u64)
+            if p == 0u32 { continue }
+            let at = (row + (x + sx) / f.k) * 4u64
+            let c = std.simd.u32x4.to_f32((std.simd.u32x4.splat(p) >> shifts) & low8)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(v.a, at) + c * unit, mut v.a, at)
+        }
+    }
+    gauss(mut v.a, mut v.b, mut v.sum, w, h, 4u64, f)
+
+    let left = (cx - f.pad.to_f32()) * cell
+    let top = (cy - f.pad.to_f32()) * cell
+    let xa = clip_in(left, k.x0, k.x1)
+    let xb = clip_in(left + (w * f.k).to_f32(), k.x0, k.x1)
+    if v.low4.len() < (w + 3u64) * 4u64 { v.low4 = Vec.filled<f32>((w + 3u64) * 4u64, 0.0) }
+    let zero = std.simd.f32x4.splat(0.0)
+    let half = std.simd.f32x4.splat(0.5)
+    let stride = dst.width.to_u64()
+    for y in clip_in(top, k.y0, k.y1)..clip_in(top + (h * f.k).to_f32(), k.y0, k.y1) {
+        let fy = (y.to_f32() + 0.5 - top) / cell + 0.5
+        let iy = fy.to_u64()
+        let wy = std.simd.f32x4.splat(fy - iy.to_f32())
+        std.simd.f32x4.store_slice(zero, mut v.low4, 0u64)
+        std.simd.f32x4.store_slice(zero, mut v.low4, (w + 1u64) * 4u64)
+        std.simd.f32x4.store_slice(zero, mut v.low4, (w + 2u64) * 4u64)
+        for i in 0u64..w {
+            let a = if iy >= 1u64 && iy <= h { std.simd.f32x4.load_slice(v.a, ((iy - 1u64) * w + i) * 4u64) } else { zero }
+            let b = if iy < h { std.simd.f32x4.load_slice(v.a, (iy * w + i) * 4u64) } else { zero }
+            std.simd.f32x4.store_slice(a + (b - a) * wy, mut v.low4, (i + 1u64) * 4u64)
+        }
+        for x in xa..xb {
+            let fx = (x.to_f32() + 0.5 - left) / cell + 0.5
+            let ix = fx.to_u64()
+            let a = std.simd.f32x4.load_slice(v.low4, ix * 4u64)
+            let b = std.simd.f32x4.load_slice(v.low4, (ix + 1u64) * 4u64)
+            let c = a + (b - a) * std.simd.f32x4.splat(fx - ix.to_f32())
+            // Rounding must not lift a channel over alpha.
+            let m = std.simd.f32x4.min(std.simd.f32x4.max(c, zero), std.simd.f32x4.splat(std.simd.f32x4.lane(c, 3u64)))
+            let p = std.simd.u32x4.reduce_add(std.simd.f32x4.to_u32(m + half) << shifts)
+            if p != 0u32 { blend_px(mut dst.pixels, (y * stride + x) * 4u64, p, 255u32) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Radial gradients
+// ---------------------------------------------------------------------------------------------
+
+/// Canvas fades between unpremultiplied colours. Where alpha and hue change together that curves,
+/// so such stretches get stops in between.
+priv fn spread_stops(stops: [GradStop], mut out: Vec<GradStop>) {
+    out.clear()
+    for i in 0u64..stops.len() {
+        if i > 0u64 {
+            let a = stops[i - 1u64]
+            let b = stops[i]
+            if (a.color & 255u32) != (b.color & 255u32) && (a.color >> 8u32) != (b.color >> 8u32) {
+                for j in 1u32..16u32 {
+                    let t = j.to_f32() / 16.0
+                    let c = 0u32
+                    for sh in [24u32, 16u32, 8u32, 0u32] {
+                        let p = ((a.color >> sh) & 255u32).to_f32()
+                        let q = ((b.color >> sh) & 255u32).to_f32()
+                        c = (c << 8u32) | (p + (q - p) * t + 0.5).to_u32()
+                    }
+                    out.push(GradStop { pos: a.pos + (b.pos - a.pos) * t, color: c })
+                }
+            }
+        }
+        out.push(stops[i])
+    }
+}
+
+priv fn fill_radial(mut r: Rasterizer, mut c: Canvas, k: PixelClip, q: RRect, ellipse: bool, g: RadialGrad, stops: [GradStop]) {
+    if stops.len() == 0u64 || !(q.x1 > q.x0) || !(q.y1 > q.y0) { return }
+    let concentric = g.cx0 == g.cx1 && g.cy0 == g.cy1
+    if !(g.r0 >= 0.0) || !(g.r1 >= 0.0) || (concentric && g.r0 == g.r1) { return }
+    spread_stops(stops, mut r.vec.stops)
+    build_segments(mut r.segs, r.vec.stops)
+    // Off-centre circles may leave part of the plane unpainted.
+    let opaque = concentric
+    for s in stops { if (s.color & 255u32) != 255u32 { opaque = false } }
+    let width = c.width.to_u64()
+    if r.row.len() < width * 4u64 { r.row = Vec.filled<u8>(width * 4u64, 0u8) }
+    let xa = clip_in(std.f32.floor(q.x0), k.x0, k.x1)
+    let xb = clip_in(std.f32.ceil(q.x1), k.x0, k.x1)
+    let ya = clip_in(std.f32.floor(q.y0), k.y0, k.y1)
+    let yb = clip_in(std.f32.ceil(q.y1), k.y0, k.y1)
+    if xb <= xa || yb <= ya { return }
+    if ellipse {
+        begin_shape(mut r.vec)
+        let _ = arc_run(mut r.vec, ArcSpec { cx: (q.x0 + q.x1) * 0.5, cy: (q.y0 + q.y1) * 0.5, rx: (q.x1 - q.x0) * 0.5, ry: (q.y1 - q.y0) * 0.5, start: 0.0, end: 360.0, closed: false })
+        fill_run(r.vec.geom.run, mut r.vec.geom.edges)
+        let n = r.vec.geom.edges.len()
+        cover_build(mut r.vec.geom, 0u64, n, 1.0, 0.0 - xa.to_f32(), 0.0 - ya.to_f32(), xb - xa, yb - ya)
+        if r.vec.mask.len() < xb - xa { r.vec.mask = Vec.filled<u8>(xb - xa, 0u8) }
+        for y in ya..yb {
+            let (a, b) = cover_row(mut r.vec.geom, y - ya, mut r.vec.mask)
+            if b <= a { continue }
+            radial_row(r.segs, g, concentric, xa + a, y, b - a, mut r.row, 0u64)
+            blend_pixels_mask(mut c.pixels, (y * width + xa + a) * 4u64, r.row, r.vec.mask[a..b])
+        }
+        return
+    }
+    for y in ya..yb {
+        let row = y * width
+        let (a, b) = flat_span_in(q, y, width, xa, xb)
+        radial_row(r.segs, g, concentric, xa, y, a - xa, mut r.row, 0u64)
+        for x in xa..a { blend_px(mut c.pixels, (row + x) * 4u64, std.bytes.load_u32_le(r.row, (x - xa) * 4u64), cov8(rrect_cov(q, x, y))) }
+        if b > a {
+            let v = cov8(overlap(y, q.y0, q.y1))
+            if opaque && v == 255u32 {
+                radial_row(r.segs, g, true, a, y, b - a, mut c.pixels, (row + a) * 4u64)
+            } else {
+                radial_row(r.segs, g, concentric, a, y, b - a, mut r.row, 0u64)
+                blend_pixels(mut c.pixels, (row + a) * 4u64, r.row, 0u64, b - a, v)
+            }
+        }
+        radial_row(r.segs, g, concentric, b, y, xb - b, mut r.row, 0u64)
+        for x in b..xb { blend_px(mut c.pixels, (row + x) * 4u64, std.bytes.load_u32_le(r.row, (x - b) * 4u64), cov8(rrect_cov(q, x, y))) }
+    }
+}
+
+/// Writes gradient pixels `x..x + n` of row `y` to `out[at..]`.
+priv fn radial_row(segs: [GradSeg], g: RadialGrad, concentric: bool, x: u64, y: u64, n: u64, mut out: [u8], at: u64) {
+    if n == 0u64 { return }
+    let px = x.to_f32() + 0.5 - g.cx0
+    let py = y.to_f32() + 0.5 - g.cy0
+    let dr = g.r1 - g.r0
+    if !concentric {
+        let cx = g.cx1 - g.cx0
+        let cy = g.cy1 - g.cy0
+        let a = cx * cx + cy * cy - dr * dr
+        for i in 0u64..n {
+            let t = two_circle_t(a, px + i.to_f32(), py, cx, cy, g.r0, dr)
+            let v = 0u32
+            if t == t { for s in segs { if t < s.to { v = seg_pixel(s, t); break } } }
+            std.bytes.store_u32_le_slice(mut out, at + i * 4u64, v)
+        }
+        return
+    }
+    // Each piece of the gradient is a ring, so in a row it is one stretch, or one on either side.
+    for s in segs {
+        let ra = g.r0 + s.from * dr
+        let rb = g.r0 + s.to * dr
+        let near = std.f32.min(ra, rb)
+        let far = std.f32.max(ra, rb)
+        if far <= std.f32.abs(py) { continue }
+        let outer = std.f32.sqrt(far * far - py * py)
+        let inner = if near > std.f32.abs(py) { std.f32.sqrt(near * near - py * py) } else { 0.0f32 }
+        let l0 = clip(std.f32.ceil(0.0 - outer - px), n)
+        let l1 = clip(std.f32.ceil(0.0 - inner - px), n)
+        let r0 = clip(std.f32.ceil(inner - px), n)
+        let r1 = clip(std.f32.ceil(outer - px), n)
+        ring_span(s, g.r0, dr, px, py, l0, l1, mut out, at)
+        ring_span(s, g.r0, dr, px, py, r0, r1, mut out, at)
+    }
+}
+
+/// The gradient position whose circle passes through a point, the largest with a radius that isn't
+/// negative; NaN where there is none.
+@inline
+priv fn two_circle_t(a: f32, px: f32, py: f32, cx: f32, cy: f32, r0: f32, dr: f32) -> f32 {
+    let b = px * cx + py * cy + r0 * dr
+    let c = px * px + py * py - r0 * r0
+    if std.f32.abs(a) < 0.001 {
+        let t = c / (2.0 * b)
+        return if r0 + t * dr >= 0.0 { t } else { std.f32.NAN }
+    }
+    let disc = b * b - a * c
+    if disc < 0.0 { return std.f32.NAN }
+    let root = std.f32.sqrt(disc)
+    let t1 = (b + root) / a
+    let t2 = (b - root) / a
+    let hi = std.f32.max(t1, t2)
+    let lo = std.f32.min(t1, t2)
+    if r0 + hi * dr >= 0.0 { hi } else if r0 + lo * dr >= 0.0 { lo } else { std.f32.NAN }
+}
+
+@overflow(wrap)
+priv fn ring_span(s: GradSeg, r0: f32, dr: f32, px: f32, py: f32, a: u64, b: u64, mut out: [u8], at: u64) {
+    if b <= a { return }
+    if s.slope[0] == 0.0 && s.slope[1] == 0.0 && s.slope[2] == 0.0 && s.slope[3] == 0.0 {
+        fill_span(mut out, at + a * 4u64, b - a, seg_pixel(s, 0.0))
+        return
+    }
+    // Channels as linear functions of the distance.
+    let m = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let q = m
+    for i in 0u64..4u64 {
+        m[i] = s.slope[i] / dr
+        q[i] = s.base[i] - m[i] * r0 + 0.5
+    }
+    let first = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+    let y2 = std.simd.f32x4.splat(py * py)
+    let mr = std.simd.f32x4.splat(m[0])
+    let mg = std.simd.f32x4.splat(m[1])
+    let mb = std.simd.f32x4.splat(m[2])
+    let ma = std.simd.f32x4.splat(m[3])
+    let qr = std.simd.f32x4.splat(q[0])
+    let qg = std.simd.f32x4.splat(q[1])
+    let qb = std.simd.f32x4.splat(q[2])
+    let qa = std.simd.f32x4.splat(q[3])
+    let e8 = std.simd.u32x4.splat(8u32)
+    let e16 = std.simd.u32x4.splat(16u32)
+    let e24 = std.simd.u32x4.splat(24u32)
+    let i = a
+    while i + 4u64 <= b {
+        let x = std.simd.f32x4.splat(px + i.to_f32()) + first
+        let d = std.simd.f32x4.sqrt(std.simd.f32x4.fma(x, x, y2))
+        let r = std.simd.f32x4.to_u32(std.simd.f32x4.fma(mr, d, qr))
+        let g = std.simd.f32x4.to_u32(std.simd.f32x4.fma(mg, d, qg))
+        let l = std.simd.f32x4.to_u32(std.simd.f32x4.fma(mb, d, qb))
+        let o = std.simd.f32x4.to_u32(std.simd.f32x4.fma(ma, d, qa))
+        std.simd.u32x4.store(r | (g << e8) | (l << e16) | (o << e24), mut out, at + i * 4u64)
+        i = i + 4u64
+    }
+    while i < b {
+        let x = px + i.to_f32()
+        std.bytes.store_u32_le_slice(mut out, at + i * 4u64, seg_pixel(s, (std.f32.sqrt(x * x + py * py) - r0) / dr))
+        i = i + 1u64
+    }
+}

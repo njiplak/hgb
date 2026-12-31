@@ -1,0 +1,515 @@
+namespace raster
+
+priv const WHITE: u32 = 0xffffffffu32
+priv const BLACK: u32 = 0x000000ffu32
+priv const RED: u32 = 0xff0000ffu32
+
+/// A file of the repository, whether tests run from its root or from `pkg/raster`.
+priv fn repo_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { path.clone() } else { "../../$path" }
+}
+
+priv fn load_atlas() -> FontAtlas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = repo_path("examples/public/fonts")?
+    FontAtlas.from_bytes(
+        std.sys.Fs.read("$dir/Inter_400Regular.ttf")?,
+        std.sys.Fs.read("$dir/Inter_600SemiBold.ttf")?,
+        std.sys.Fs.read("$dir/Inter_800ExtraBold.ttf")?,
+    )?
+}
+
+priv fn setup() -> Rasterizer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { Rasterizer.new(load_atlas()?) }
+
+/// Paints one list on a fresh canvas.
+priv fn paint(mut r: Rasterizer, l: DrawList, w: u32, h: u32, bg: u32) -> Canvas {
+    let c = Canvas.new(w, h)
+    c.clear(bg)
+    r.render(l, mut c)
+    c
+}
+
+priv fn red(c: Canvas, x: u32, y: u32) -> u32 { c.pixel(x, y) >> 24u32 }
+priv fn near(a: u32, b: u32, tol: u32) -> bool { if a > b { a - b <= tol } else { b - a <= tol } }
+
+priv fn group(opacity: f32) -> DrawCmd {
+    .PushLayer { opacity, has_transform: false, cx: 0.0, cy: 0.0, m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, tx: 0.0, ty: 0.0 }
+}
+
+priv fn moved(opacity: f32, tx: f32, ty: f32) -> DrawCmd {
+    .PushLayer { opacity, has_transform: true, cx: 0.0, cy: 0.0, m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, tx, ty }
+}
+
+/// Scale and clockwise rotation about `(cx, cy)`.
+priv fn turned(opacity: f32, cx: f32, cy: f32, scale: f32, deg: f32, ty: f32) -> DrawCmd {
+    let (s, c) = std.f32.sin_cos(deg * std.f32.PI / 180.0)
+    .PushLayer { opacity, has_transform: true, cx, cy, m00: scale * c, m01: 0.0 - scale * s, m10: scale * s, m11: scale * c, tx: 0.0, ty }
+}
+
+priv fn fill(x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) -> DrawCmd { .FillRect { x, y, w, h, radius, color } }
+
+/// Total ink of white on black.
+priv fn ink(c: Canvas) -> f64 {
+    let sum = 0u64
+    for i in 0u64..c.width.to_u64() * c.height.to_u64() { sum = sum + c.pixels[i * 4u64].to_u64() }
+    sum.to_f64() / 255.0
+}
+
+test "fill rect: opaque, translucent, fractional and clipped" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let l = DrawList.new()
+        l.push(fill(2.0, 2.0, 10.0, 5.0, 0.0, 0x12345678u32 | 0xffu32))
+        l.push(fill(20.5, 2.0, 2.0, 2.0, 0.0, WHITE))
+        l.push(fill(2.0, 20.0, 10.0, 5.0, 0.0, 0xffffff80u32))
+        l.push(fill(-5.0, 28.0, 500.0, 500.0, 0.0, RED))
+        l.push(fill(0.0, 0.0, -4.0, 5.0, 0.0, RED))
+        let c = paint(mut r, l, 40u32, 32u32, BLACK)
+        assert c.pixel(2u32, 2u32) == 0x123456ffu32
+        assert c.pixel(11u32, 6u32) == 0x123456ffu32
+        assert c.pixel(12u32, 6u32) == BLACK
+        assert c.pixel(1u32, 2u32) == BLACK
+        // Half-covered columns at both ends, full between.
+        assert near(red(c, 20u32, 2u32), 128u32, 1u32)
+        assert red(c, 21u32, 2u32) == 255u32
+        assert near(red(c, 22u32, 2u32), 128u32, 1u32)
+        assert near(red(c, 5u32, 22u32), 128u32, 1u32)
+        assert c.pixel(39u32, 31u32) == RED
+        assert c.pixel(0u32, 0u32) == BLACK
+    }
+}
+
+test "rounded fill covers the area of its shape" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        for frac in [0.0f32, 0.25f32, 0.6f32] {
+            let l = DrawList.new()
+            l.push(fill(10.0 + frac, 10.0 + frac, 80.0, 60.0, 20.0, WHITE))
+            let c = paint(mut r, l, 100u32, 90u32, BLACK)
+            let want = 80.0 * 60.0 - (4.0 - std.f64.PI) * 400.0
+            assert std.f64.abs(ink(c) - want) < 4.0
+            assert red(c, 10u32, 10u32) == 0u32
+            assert red(c, 50u32, 40u32) == 255u32
+        }
+        // A radius past half a side makes a circle.
+        let l = DrawList.new()
+        l.push(fill(10.0, 10.0, 40.0, 40.0, 999.0, WHITE))
+        assert std.f64.abs(ink(paint(mut r, l, 60u32, 60u32, BLACK)) - std.f64.PI * 400.0) < 3.0
+    }
+}
+
+priv fn ramp(x: f32, y: f32, w: f32, h: f32, radius: f32, angle_deg: f32, move stops: Vec<GradStop>) -> DrawCmd {
+    .FillLinearGradient { x, y, w, h, radius, angle_deg, stops: move stops }
+}
+
+test "linear gradient: angles, stops, alpha, corners" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let bw = [GradStop { pos: 0.0, color: BLACK }, GradStop { pos: 1.0, color: WHITE }]
+        for turn in 0u32..4u32 {
+            let l = DrawList.new()
+            l.push(ramp(0.0, 0.0, 100.0, 100.0, 0.0, turn.to_f32() * 90.0, bw.to_vec()))
+            let c = paint(mut r, l, 100u32, 100u32, RED)
+            let k = 25u32
+            let v = if turn == 0u32 { red(c, 50u32, 99u32 - k) } else if turn == 1u32 { red(c, k, 50u32) } else if turn == 2u32 { red(c, 50u32, k) } else { red(c, 99u32 - k, 50u32) }
+            assert near(v, 65u32, 1u32)
+        }
+        // At an oblique angle each pixel must match the CSS formula.
+        let l = DrawList.new()
+        l.push(ramp(0.0, 0.0, 160.0, 90.0, 0.0, 140.0, bw.to_vec()))
+        let c = paint(mut r, l, 160u32, 90u32, RED)
+        let (s, co) = std.f64.sin_cos(140.0 * std.f64.PI / 180.0)
+        let len = std.f64.abs(160.0 * s) + std.f64.abs(90.0 * co)
+        for y in 0u32..90u32 {
+            for x in 0u32..160u32 {
+                let t = ((x.to_f64() - 79.5) * s - (y.to_f64() - 44.5) * co) / len + 0.5
+                assert std.f64.abs(red(c, x, y).to_f64() - t * 255.0) < 0.52
+            }
+        }
+        // Eight stops, one of them a hard edge.
+        let many = Vec.new<GradStop>()
+        for i in 0u32..8u32 {
+            let pos = if i == 4u32 { 3.0f32 / 7.0 } else { i.to_f32() / 7.0 }
+            many.push(GradStop { pos, color: if i % 2u32 == 0u32 { WHITE } else { BLACK } })
+        }
+        let l2 = DrawList.new()
+        l2.push(ramp(0.0, 0.0, 700.0, 4.0, 0.0, 90.0, move many))
+        let c2 = paint(mut r, l2, 700u32, 4u32, RED)
+        assert red(c2, 0u32, 0u32) > 250u32
+        assert red(c2, 100u32, 0u32) < 4u32
+        assert red(c2, 299u32, 0u32) < 4u32
+        assert red(c2, 300u32, 0u32) > 250u32
+        assert red(c2, 699u32, 0u32) < 4u32
+        // Fades to transparent over the backdrop; rounded corners stay clear.
+        let l3 = DrawList.new()
+        l3.push(ramp(0.0, 0.0, 100.0, 40.0, 20.0, 90.0, [GradStop { pos: 0.0, color: WHITE }, GradStop { pos: 1.0, color: 0xffffff00u32 }].to_vec()))
+        let c3 = paint(mut r, l3, 100u32, 40u32, BLACK)
+        assert c3.pixel(0u32, 0u32) == BLACK
+        assert near(red(c3, 50u32, 20u32), 126u32, 2u32)
+        assert near(red(c3, 1u32, 20u32), 251u32, 3u32)
+    }
+}
+
+test "stroke rect draws a border inside the box" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let l = DrawList.new()
+        l.push(.StrokeRect { x: 10.0, y: 10.0, w: 100.0, h: 80.0, radius: 20.0, border_width: 2.0, color: WHITE })
+        let c = paint(mut r, l, 120u32, 100u32, BLACK)
+        assert red(c, 60u32, 9u32) == 0u32
+        assert red(c, 60u32, 10u32) == 255u32
+        assert red(c, 60u32, 11u32) == 255u32
+        assert red(c, 60u32, 12u32) == 0u32
+        assert red(c, 10u32, 50u32) == 255u32
+        assert red(c, 12u32, 50u32) == 0u32
+        assert red(c, 109u32, 50u32) == 255u32
+        assert red(c, 60u32, 89u32) == 255u32
+        assert red(c, 60u32, 50u32) == 0u32
+        assert red(c, 10u32, 10u32) == 0u32
+        let area = 8000.0 - (4.0 - std.f64.PI) * 400.0 - (96.0 * 76.0 - (4.0 - std.f64.PI) * 324.0)
+        assert std.f64.abs(ink(c) - area) < 4.0
+        // Wider than the box: a solid fill.
+        let l2 = DrawList.new()
+        l2.push(.StrokeRect { x: 5.0, y: 5.0, w: 10.0, h: 10.0, radius: 0.0, border_width: 9.0, color: WHITE })
+        assert std.f64.abs(ink(paint(mut r, l2, 20u32, 20u32, BLACK)) - 100.0) < 0.01
+    }
+}
+
+priv fn shadow(x: f32, y: f32, w: f32, h: f32, radius: f32, dx: f32, dy: f32, blur: f32, spread: f32, color: u32) -> DrawCmd {
+    .BoxShadow { x, y, w, h, radius, dx, dy, blur, spread, color }
+}
+
+test "box shadow: offset, spread, blur profile and hole" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        // Sharp: offset plus spread, minus the box.
+        let l = DrawList.new()
+        l.push(shadow(20.0, 20.0, 40.0, 40.0, 0.0, 10.0, 5.0, 0.0, 3.0, WHITE))
+        let c = paint(mut r, l, 100u32, 100u32, BLACK)
+        assert red(c, 26u32, 61u32) == 0u32
+        assert red(c, 27u32, 61u32) == 255u32
+        assert red(c, 72u32, 67u32) == 255u32
+        assert red(c, 73u32, 67u32) == 0u32
+        assert red(c, 40u32, 40u32) == 0u32
+        // Blurred, cast well away from the box: half strength at the edge, a Gaussian across it.
+        let l2 = DrawList.new()
+        l2.push(shadow(-1000.0, 100.0, 300.0, 200.0, 0.0, 1100.0, 0.0, 40.0, 0.0, WHITE))
+        let c2 = paint(mut r, l2, 500u32, 400u32, BLACK)
+        assert red(c2, 250u32, 200u32) == 255u32
+        for k in 0u32..55u32 {
+            let d = k.to_f64() + 0.5
+            let want = 0.5 * std.f64.erfc(d / 20.0 / std.f64.sqrt(2.0)) * 255.0
+            assert std.f64.abs(red(c2, 400u32 + k, 200u32).to_f64() - want) < 5.0
+            assert near(red(c2, 400u32 + k, 200u32), red(c2, 99u32 - k, 200u32), 1u32)
+            assert near(red(c2, 250u32, 300u32 + k), red(c2, 250u32, 99u32 - k), 1u32)
+        }
+        assert std.f64.abs(ink(c2) - 60000.0) < 150.0
+        // Partly off the canvas on every side.
+        let l3 = DrawList.new()
+        l3.push(shadow(-50.0, -50.0, 160.0, 160.0, 12.0, 0.0, 8.0, 30.0, 4.0, 0x00000080u32))
+        l3.push(fill(-50.0, -50.0, 160.0, 160.0, 12.0, RED))
+        assert paint(mut r, l3, 60u32, 60u32, WHITE).pixel(30u32, 30u32) == RED
+    }
+}
+
+test "stretched shadow mask equals the full blur" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let l = DrawList.new()
+        l.push(shadow(-900.0, 60.0, 260.0, 180.0, 16.0, 960.5, 0.0, 16.0, 0.0, WHITE))
+        let c = paint(mut r, l, 380u32, 300u32, BLACK)
+        let q = rrect(60.5, 60.0, 260.0, 180.0, 16.0)
+        let a = Vec.with_capacity<f32>(114000u64)
+        for y in 0u64..300u64 { for x in 0u64..380u64 { a.push(rrect_cov(q, x, y)) } }
+        let b = a.clone()
+        let sum = Vec.new<f32>()
+        let box = blur_box(16.0)
+        blur_columns(mut a, mut b, mut sum, 380u64, 300u64, box)
+        transpose(a, mut b, 380u64, 300u64)
+        blur_columns(mut b, mut a, mut sum, 300u64, 380u64, box)
+        for y in 0u64..300u64 {
+            for x in 0u64..380u64 {
+                assert near(red(c, x.to_u32(), y.to_u32()), cov8(b[x * 300u64 + y]), 1u32)
+            }
+        }
+    }
+}
+
+test "layers: grouped opacity, nesting, translation" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        // Overlapping children must not show through each other.
+        let l = DrawList.new()
+        l.push(group(0.5))
+        l.push(fill(10.0, 10.0, 30.0, 30.0, 0.0, RED))
+        l.push(fill(20.0, 20.0, 30.0, 30.0, 0.0, WHITE))
+        l.push(.PopLayer)
+        l.push(fill(0.0, 0.0, 2.0, 2.0, 0.0, WHITE))
+        let c = paint(mut r, l, 60u32, 60u32, BLACK)
+        assert near(red(c, 12u32, 12u32), 128u32, 1u32)
+        assert c.pixel(25u32, 25u32) == c.pixel(45u32, 45u32)
+        assert near(red(c, 25u32, 25u32), 128u32, 1u32)
+        assert c.pixel(0u32, 0u32) == WHITE
+        // Opacities multiply and offsets add up; content after the pops is unaffected.
+        let l2 = DrawList.new()
+        l2.push(moved(0.5, 10.0, 0.0))
+        l2.push(moved(0.5, 0.0, 20.0))
+        l2.push(fill(0.0, 0.0, 10.0, 10.0, 0.0, WHITE))
+        l2.push(.PopLayer)
+        l2.push(fill(0.0, 0.0, 10.0, 10.0, 0.0, WHITE))
+        l2.push(.PopLayer)
+        l2.push(fill(50.0, 50.0, 5.0, 5.0, 0.0, WHITE))
+        let c2 = paint(mut r, l2, 60u32, 60u32, BLACK)
+        assert near(red(c2, 15u32, 25u32), 64u32, 1u32)
+        assert near(red(c2, 15u32, 5u32), 128u32, 1u32)
+        assert red(c2, 5u32, 5u32) == 0u32
+        assert c2.pixel(52u32, 52u32) == WHITE
+        // Invisible layers are skipped whole, nested ones included.
+        let l3 = DrawList.new()
+        l3.push(group(0.0))
+        l3.push(group(1.0))
+        l3.push(fill(0.0, 0.0, 60.0, 60.0, 0.0, RED))
+        l3.push(.PopLayer)
+        l3.push(fill(0.0, 0.0, 60.0, 60.0, 0.0, RED))
+        l3.push(.PopLayer)
+        l3.push(fill(0.0, 0.0, 5.0, 5.0, 0.0, WHITE))
+        let c3 = paint(mut r, l3, 60u32, 60u32, BLACK)
+        assert c3.pixel(30u32, 30u32) == BLACK
+        assert c3.pixel(2u32, 2u32) == WHITE
+        // Unbalanced lists are tolerated.
+        let l4 = DrawList.new()
+        l4.push(.PopLayer)
+        l4.push(group(0.5))
+        l4.push(fill(0.0, 0.0, 5.0, 5.0, 0.0, WHITE))
+        assert near(red(paint(mut r, l4, 9u32, 9u32, BLACK), 2u32, 2u32), 128u32, 1u32)
+    }
+}
+
+test "layers: scale and rotation about a centre" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let l = DrawList.new()
+        l.push(turned(1.0, 50.0, 50.0, 0.5, 0.0, 10.0))
+        l.push(fill(10.0, 10.0, 80.0, 80.0, 0.0, WHITE))
+        l.push(.PopLayer)
+        let c = paint(mut r, l, 100u32, 100u32, BLACK)
+        assert std.f64.abs(ink(c) - 1600.0) < 20.0
+        assert red(c, 31u32, 41u32) == 255u32
+        assert red(c, 28u32, 41u32) == 0u32
+        assert red(c, 68u32, 78u32) == 255u32
+        assert red(c, 50u32, 82u32) == 0u32
+        // 90 degrees clockwise takes the top bar to the right side.
+        let l2 = DrawList.new()
+        l2.push(turned(1.0, 50.0, 50.0, 1.0, 90.0, 0.0))
+        l2.push(fill(20.0, 20.0, 60.0, 10.0, 0.0, WHITE))
+        l2.push(.PopLayer)
+        let c2 = paint(mut r, l2, 100u32, 100u32, BLACK)
+        assert red(c2, 75u32, 50u32) > 253u32
+        assert red(c2, 25u32, 50u32) == 0u32
+        assert red(c2, 50u32, 25u32) == 0u32
+        // 45 degrees keeps the area; half opacity halves the ink.
+        let l3 = DrawList.new()
+        l3.push(turned(0.5, 50.0, 50.0, 1.0, 45.0, 0.0))
+        l3.push(fill(30.0, 30.0, 40.0, 40.0, 0.0, WHITE))
+        l3.push(.PopLayer)
+        assert std.f64.abs(ink(paint(mut r, l3, 100u32, 100u32, BLACK)) - 803.0) < 10.0
+        // Degenerate and off-screen layers draw nothing.
+        let l4 = DrawList.new()
+        l4.push(turned(1.0, 50.0, 50.0, 0.0, 0.0, 0.0))
+        l4.push(fill(0.0, 0.0, 99.0, 99.0, 0.0, WHITE))
+        l4.push(.PopLayer)
+        l4.push(turned(1.0, 50.0, 50.0, 0.9, 10.0, 5000.0))
+        l4.push(fill(0.0, 0.0, 99.0, 99.0, 0.0, WHITE))
+        l4.push(.PopLayer)
+        assert ink(paint(mut r, l4, 100u32, 100u32, BLACK)) == 0.0
+    }
+}
+
+priv fn text(x: f32, y_baseline: f32, font_size: f32, font_weight: u16, color: u32, s: str) -> DrawCmd {
+    .TextRun { x, y_baseline, font_size, font_weight, color, text: s.clone() }
+}
+
+test "Inter 400, 600 and 800 text" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        assert face_index(499u16) == 0u64 && face_index(500u16) == 1u64 && face_index(699u16) == 1u64 && face_index(700u16) == 2u64
+        let last = 0.0f64
+        for weight in [400u16, 600u16, 800u16] {
+            let l = DrawList.new()
+            l.push(text(10.0, 60.0, 48.0, weight, WHITE, "HIl Hello"))
+            let c = paint(mut r, l, 320u32, 90u32, BLACK)
+            // Capitals stand on the baseline and reach the cap height (0.727 em).
+            let first = 90u32
+            let end = 0u32
+            for y in 0u32..90u32 {
+                for x in 10u32..44u32 {
+                    if red(c, x, y) > 127u32 { first = std.num.min(first, y); end = y }
+                }
+            }
+            assert end == 59u32
+            assert near(first, 25u32, 1u32)
+            // Heavier faces put down more ink.
+            let total = ink(c)
+            assert total > last * 1.1
+            last = total
+        }
+        // Counters are holes: the middle of an "o" is empty.
+        let l = DrawList.new()
+        l.push(text(0.0, 90.0, 100.0, 800u16, WHITE, "o"))
+        let c = paint(mut r, l, 80u32, 100u32, BLACK)
+        let mid = (r.atlas.measure("o", 100.0, 800u16) * 0.5).to_u32()
+        assert red(c, mid, 62u32) == 0u32
+        assert red(c, 10u32, 62u32) == 255u32
+        // Measured against Chrome's baseline: "Hello, Motion" at 148px runs from 160 to about 1124.
+        assert std.f32.abs(r.atlas.measure("Hello, Motion", 148.0, 800u16) - 970.0) < 12.0
+        // Glyphs partly outside every edge don't trap, and accents and unknown characters are fine.
+        let l2 = DrawList.new()
+        l2.push(text(-30.0, 10.0, 60.0, 600u16, WHITE, "clip \u{e9}\u{2014}\u{1f600}"))
+        l2.push(text(3.0, 45.0, 60.0, 600u16, WHITE, "clip"))
+        assert ink(paint(mut r, l2, 40u32, 30u32, BLACK)) > 10.0
+        // A warm cache rasterizes nothing new.
+        let before = r.atlas.rasterized()
+        let _ = paint(mut r, l2, 40u32, 30u32, BLACK)
+        assert r.atlas.rasterized() == before
+    }
+}
+
+test "png round trip" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let l = DrawList.new()
+        l.push(ramp(0.0, 0.0, 64.0, 48.0, 0.0, 33.0, [GradStop { pos: 0.0, color: 0xff7a59ffu32 }, GradStop { pos: 1.0, color: 0x2a1f5cffu32 }].to_vec()))
+        l.push(text(4.0, 30.0, 20.0, 600u16, WHITE, "png"))
+        let c = paint(mut r, l, 64u32, 48u32, BLACK)
+        let back = decode_png(encode_png(c)?)?
+        assert back.width == 64u32 && back.height == 48u32
+        assert back.pixels == c.pixels
+        // Transparency survives to within rounding of the premultiplied form.
+        let l2 = DrawList.new()
+        l2.push(fill(4.0, 4.0, 30.0, 30.0, 9.0, 0x3366cc80u32))
+        let c2 = paint(mut r, l2, 40u32, 40u32, 0u32)
+        assert compute_ssim(c2, decode_png(encode_png(c2)?)?).max_diff <= 1u32
+    }
+}
+
+test "ssim sanity" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let l = DrawList.new()
+        l.push(text(4.0, 40.0, 40.0, 800u16, WHITE, "Same"))
+        let a = paint(mut r, l, 120u32, 60u32, BLACK)
+        let same = compute_ssim(a, a)
+        assert same.ssim == 1.0 && same.max_diff == 0u32 && same.mae_r == 0.0
+        l.push(fill(50.0, 10.0, 20.0, 20.0, 0.0, RED))
+        let diff = compute_ssim(a, paint(mut r, l, 120u32, 60u32, BLACK))
+        assert diff.ssim < 0.99 && diff.ssim > 0.0 && diff.max_diff == 255u32
+        assert diff.mae_r > 0.0 && diff.mae_a == 0.0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HelloMotion, laid out by hand
+// ---------------------------------------------------------------------------------------------
+
+priv fn baseline(m: FontMetrics, line_y: f32, size: f32, line_height: f32) -> f32 {
+    let ascent = m.ascender * size / m.units_per_em
+    let descent = (0.0 - m.descender) * size / m.units_per_em
+    line_y + (size * line_height - (ascent + descent)) * 0.5 + ascent
+}
+
+/// `HelloMotion` from its title's end pose on. `enter` is the cards' spring value by card and
+/// `local` their frame number; cards that haven't started yet have a negative one.
+priv fn hello(a: FontAtlas, frame: f32, enter: [f32], local: [f32]) -> DrawList {
+    let l = DrawList.new()
+    l.push(ramp(0.0, 0.0, 1920.0, 1080.0, 0.0, 120.0 + 40.0 * frame / 149.0,
+        [GradStop { pos: 0.0, color: 0x0b1026ffu32 }, GradStop { pos: 1.0, color: 0x2a1f5cffu32 }].to_vec()))
+    let m4 = a.metrics(400u16)
+    let m6 = a.metrics(600u16)
+    let m8 = a.metrics(800u16)
+    l.push(text(160.0, baseline(m8, 170.0, 148.0, 1.1), 148.0, 800u16, WHITE, "Hello, Motion"))
+    l.push(text(160.0, baseline(m4, 348.8, 44.0, 1.2), 44.0, 400u16, 0xb9c3e6ffu32, "Every pixel is a function of the frame number."))
+    let titles = ["Interpolate", "Spring", "Sequence"]
+    let bodies = ["Map frames to values", "Physics-based easing", "Shift time per layer"]
+    let colors = [0xff7a59ffu32, 0xffc857ffu32, 0x4fd1c5ffu32]
+    for i in 0u64..3u64 {
+        if local[i] < 0.0 { continue }
+        let x = 160.0 + i.to_f32() * 550.0
+        let y = 530.0f32
+        let e = enter[i]
+        let ty = (1.0 - e) * 220.0 + std.f32.sin(local[i] / 18.0) * 8.0
+        l.push(turned(std.f32.min(local[i] / 10.0, 1.0), x + 250.0, y + 170.0, 0.8 + e * 0.2, 0.0, ty))
+        l.push(shadow(x, y, 500.0, 340.0, 36.0, 0.0, 24.0, 48.0, 0.0, 0x00000059u32))
+        l.push(fill(x, y, 500.0, 340.0, 36.0, 0x1c2550ffu32))
+        l.push(.StrokeRect { x, y, w: 500.0, h: 340.0, radius: 36.0, border_width: 2.0, color: 0x34407affu32 })
+        l.push(turned(1.0, x + 90.0, y + 90.0, 1.0, (e - 1.0) * 90.0, 0.0))
+        l.push(fill(x + 46.0, y + 46.0, 88.0, 88.0, 24.0, colors[i]))
+        l.push(.PopLayer)
+        l.push(text(x + 46.0, baseline(m6, y + 174.0, 52.0, 1.2), 52.0, 600u16, WHITE, titles[i]))
+        l.push(text(x + 46.0, baseline(m4, y + 246.4, 32.0, 1.2), 32.0, 400u16, 0xb9c3e6ffu32, bodies[i]))
+        l.push(.PopLayer)
+    }
+    let t = std.f32.clamp((frame - 70.0) / 45.0, 0.0, 1.0)
+    let eased = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - 4.0 * (1.0 - t) * (1.0 - t) * (1.0 - t) }
+    l.push(ramp(160.0, 940.0, eased * 1600.0, 12.0, 6.0, 90.0,
+        [GradStop { pos: 0.0, color: 0xff7a59ffu32 }, GradStop { pos: 0.5, color: 0xffc857ffu32 }, GradStop { pos: 1.0, color: 0x4fd1c5ffu32 }].to_vec()))
+    l
+}
+
+/// Remotion's spring for damping 12, mass 0.8, stiffness 100, at 30 fps.
+priv fn card_spring(local: f32) -> f32 {
+    if local <= 0.0 { return 0.0 }
+    let t = local / 30.0
+    let w0 = std.f32.sqrt(100.0 / 0.8)
+    let zeta = 12.0 / (2.0 * std.f32.sqrt(80.0))
+    let w1 = w0 * std.f32.sqrt(1.0 - zeta * zeta)
+    1.0 - std.f32.exp(0.0 - zeta * w0 * t) * (std.f32.sin(w1 * t) * (zeta * w0 / w1) + std.f32.cos(w1 * t))
+}
+
+priv fn hello_frame(a: FontAtlas, frame: f32) -> DrawList {
+    let local = [frame - 25.0, frame - 35.0, frame - 45.0]
+    hello(a, frame, [card_spring(local[0]), card_spring(local[1]), card_spring(local[2])], local)
+}
+
+test "HelloMotion against Chrome's frames" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        for n in [30u32, 75u32, 149u32] {
+            let name = if n < 100u32 { "00$n" } else { "0$n" }
+            let want = decode_png(std.sys.Fs.read(repo_path("examples/baseline/frames/HelloMotion/frame-$name.png")?)?)?
+            assert want.width == 1920u32 && want.height == 1080u32
+            assert compute_ssim(want, want).ssim == 1.0
+            let got = paint(mut r, hello_frame(r.atlas, n.to_f32()), 1920u32, 1080u32, BLACK)
+            let d = compute_ssim(got, want)
+            std.sys.Stdio.eprintln("HelloMotion frame $n vs Chrome: ssim ${d.ssim} mae ${d.mae_r} ${d.mae_g} ${d.mae_b} max ${d.max_diff}")
+            assert d.ssim > 0.9
+            if std.sys.Env.var("RASTER_DUMP") is .Some(dir) { std.sys.Fs.write("$dir/frame-$name.png", encode_png(got)?)? }
+        }
+    }
+}
+
+test "1080p frame time and steady-state allocations" {
+    provide { std.sys.Host } {
+        let r = setup()?
+        let c = Canvas.new(1920u32, 1080u32)
+        let settled = hello_frame(r.atlas, 75.0)
+        let moving = hello_frame(r.atlas, 30.0)
+        for which in [0u32, 1u32] {
+            let l = if which == 0u32 { settled.cmds.view_of() } else { moving.cmds.view_of() }
+            let name = if which == 0u32 { "frame 75 (settled)" } else { "frame 30 (fade, scale, rotate)" }
+            let list = DrawList { cmds: l.to_vec() }
+            let t0 = std.perf.now_ns()
+            r.render(list, mut c)
+            let cold = std.perf.now_ns() - t0
+            r.render(list, mut c)
+            let allocs = std.perf.heap_allocs()
+            let best = cold
+            for _ in 0u32..20u32 {
+                let t = std.perf.now_ns()
+                r.render(list, mut c)
+                best = std.num.min(best, std.perf.now_ns() - t)
+            }
+            let extra = std.perf.heap_allocs() - allocs
+            std.sys.Stdio.eprintln("1080p $name: cold ${cold.to_f64() / 1000000.0} ms, warm best ${best.to_f64() / 1000000.0} ms, $extra allocations in 20 warm frames")
+            assert extra == 0u64
+        }
+    }
+}

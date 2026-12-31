@@ -1,0 +1,174 @@
+{
+  "generatedAt": "2026-12-30T07:50:40.684Z",
+  "machine": {
+    "platform": "darwin",
+    "osVersion": "27.2",
+    "kernel": "27.2.0",
+    "arch": "arm64",
+    "cpu": "Apple M5",
+    "cpuCores": 10,
+    "totalMemoryMb": 16384,
+    "node": "v26.15.1",
+    "remotion": "4.0.552"
+  },
+  "method": {
+    "runsPerComposition": 5,
+    "concurrency": 5,
+    "loadAverageAtStart": [
+      6.01,
+      7.47,
+      6.18
+    ],
+    "headline": "metrics of the run with the median wall time",
+    "wallMs": "remotion render of a prebuilt bundle: CLI + browser startup, frames, encode",
+    "peakRssMb": "peak summed RSS of the whole process tree, sampled every ~200 ms; shared pages count once per process",
+    "largestProcessRssMb": "maximum resident set size from /usr/bin/time -l: largest single process, not a total"
+  },
+  "bundle": {
+    "wallMs": 1117,
+    "peakRssMb": 700.4,
+    "largestProcessRssMb": 695.3
+  },
+  "compositions": {
+    "HelloMotion": {
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationInFrames": 150,
+      "wallMs": 2380,
+      "peakRssMb": 2198.5,
+      "largestProcessRssMb": 736,
+      "effectiveFps": 63.03,
+      "mp4Bytes": 677093,
+      "fastestWallMs": 2341,
+      "output": "out/HelloMotion.mp4",
+      "runs": [
+        {
+          "wallMs": 2533,
+          "peakRssMb": 2140.2,
+          "largestProcessRssMb": 738.9,
+          "effectiveFps": 59.22,
+          "mp4Bytes": 677093
+        },
+        {
+          "wallMs": 2347,
+          "peakRssMb": 2192.1,
+          "largestProcessRssMb": 736,
+          "effectiveFps": 63.91,
+          "mp4Bytes": 677093
+        },
+        {
+          "wallMs": 2341,
+          "peakRssMb": 2197.9,
+          "largestProcessRssMb": 736.1,
+          "effectiveFps": 64.08,
+          "mp4Bytes": 677093
+        },
+        {
+          "wallMs": 2380,
+          "peakRssMb": 2198.5,
+          "largestProcessRssMb": 736,
+          "effectiveFps": 63.03,
+          "mp4Bytes": 677093
+        },
+        {
+          "wallMs": 2448,
+          "peakRssMb": 2190.8,
+          "largestProcessRssMb": 735.9,
+          "effectiveFps": 61.27,
+          "mp4Bytes": 677093
+        }
+      ],
+      "keyframes": [
+        {
+          "frame": 0,
+          "path": "baseline/frames/HelloMotion/frame-0000.png"
+        },
+        {
+          "frame": 30,
+          "path": "baseline/frames/HelloMotion/frame-0030.png"
+        },
+        {
+          "frame": 75,
+          "path": "baseline/frames/HelloMotion/frame-0075.png"
+        },
+        {
+          "frame": 149,
+          "path": "baseline/frames/HelloMotion/frame-0149.png"
+        }
+      ]
+    },
+    "SlidesCaptions": {
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "durationInFrames": 300,
+      "wallMs": 3600,
+      "peakRssMb": 2253.7,
+      "largestProcessRssMb": 741.9,
+      "effectiveFps": 83.33,
+      "mp4Bytes": 886223,
+      "fastestWallMs": 3538,
+      "output": "out/SlidesCaptions.mp4",
+      "runs": [
+        {
+          "wallMs": 3575,
+          "peakRssMb": 2255.6,
+          "largestProcessRssMb": 741.9,
+          "effectiveFps": 83.92,
+          "mp4Bytes": 886223
+        },
+        {
+          "wallMs": 3538,
+          "peakRssMb": 2260.2,
+          "largestProcessRssMb": 735.9,
+          "effectiveFps": 84.79,
+          "mp4Bytes": 886223
+        },
+        {
+          "wallMs": 3600,
+          "peakRssMb": 2253.7,
+          "largestProcessRssMb": 741.9,
+          "effectiveFps": 83.33,
+          "mp4Bytes": 886223
+        },
+        {
+          "wallMs": 3610,
+          "peakRssMb": 2251.7,
+          "largestProcessRssMb": 738.9,
+          "effectiveFps": 83.1,
+          "mp4Bytes": 886223
+        },
+        {
+          "wallMs": 3651,
+          "peakRssMb": 2258.2,
+          "largestProcessRssMb": 738.9,
+          "effectiveFps": 82.17,
+          "mp4Bytes": 886223
+        }
+      ],
+      "keyframes": [
+        {
+          "frame": 0,
+          "path": "baseline/frames/SlidesCaptions/frame-0000.png"
+        },
+        {
+          "frame": 45,
+          "path": "baseline/frames/SlidesCaptions/frame-0045.png"
+        },
+        {
+          "frame": 120,
+          "path": "baseline/frames/SlidesCaptions/frame-0120.png"
+        },
+        {
+          "frame": 210,
+          "path": "baseline/frames/SlidesCaptions/frame-0210.png"
+        },
+        {
+          "frame": 299,
+          "path": "baseline/frames/SlidesCaptions/frame-0299.png"
+        }
+      ]
+    }
+  }
+}

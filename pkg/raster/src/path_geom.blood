@@ -1,0 +1,486 @@
+namespace raster
+
+// Vector geometry: polylines become closed outlines, outlines become 8-bit coverage. Everything the
+// vector painters draw, glyph outlines included, goes through here.
+
+@derive(Copy)
+priv struct Pt { x: f32, y: f32 }
+
+@derive(Copy)
+priv struct Edge { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+priv const CAP_BUTT: u8 = 0u8
+priv const CAP_ROUND: u8 = 1u8
+priv const JOIN_MITER: u8 = 0u8
+priv const JOIN_ROUND: u8 = 1u8
+
+/// Outlines being built and the buffers that turn them into coverage, reused from shape to shape.
+priv struct Geom {
+    edges: Vec<Edge>,
+    /// The polyline to fill or stroke.
+    run: Vec<Pt>,
+    aux: Vec<Pt>,
+    /// Signed area differences, `stride` per row. All zero between shapes.
+    accum: Vec<f32>,
+    /// Touched cells of each row.
+    lo: Vec<u32>,
+    hi: Vec<u32>,
+    stride: u64,
+    w: u64,
+}
+
+priv fn new_geom() -> Geom {
+    Geom {
+        edges: Vec.new<Edge>(), run: Vec.new<Pt>(), aux: Vec.new<Pt>(), accum: Vec.new<f32>(),
+        lo: Vec.new<u32>(), hi: Vec.new<u32>(), stride: 0u64, w: 0u64,
+    }
+}
+
+@inline
+priv fn push_edge(mut out: Vec<Edge>, a: Pt, b: Pt) {
+    if a.y != b.y { out.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y }) }
+}
+
+/// Appends a point unless it repeats the last one or isn't finite.
+priv fn add_point(mut run: Vec<Pt>, x: f32, y: f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return }
+    if run.len() > 0u64 {
+        let l = run[run.len() - 1u64]
+        if std.f32.abs(l.x - x) < 0.0005 && std.f32.abs(l.y - y) < 0.0005 { return }
+    }
+    run.push(Pt { x, y })
+}
+
+/// Drops the last point of a closed run when it repeats the first.
+priv fn close_run(mut run: Vec<Pt>) {
+    let n = run.len()
+    if n < 2u64 { return }
+    let a = run[0]
+    let b = run[n - 1u64]
+    if std.f32.abs(a.x - b.x) < 0.0005 && std.f32.abs(a.y - b.y) < 0.0005 { run.truncate(n - 1u64) }
+}
+
+/// Closed outline of a polygon.
+priv fn fill_run(p: [Pt], mut out: Vec<Edge>) {
+    let n = p.len()
+    if n < 3u64 { return }
+    let prev = p[n - 1u64]
+    for q in p { push_edge(mut out, prev, q); prev = q }
+}
+
+/// Appends an elliptic arc, clockwise on screen for a positive `sweep` (radians).
+priv fn arc_points(mut run: Vec<Pt>, cx: f32, cy: f32, rx: f32, ry: f32, start: f32, sweep: f32) {
+    // Chords stay within 1/70 px of the curve.
+    let r = std.f32.max(rx, ry)
+    let step = 0.34 / std.f32.sqrt(std.f32.max(r, 0.05))
+    let n = std.f32.clamp(std.f32.ceil(sweep / step), 4.0, 4096.0).to_u64()
+    for i in 0u64..=n {
+        let (s, c) = std.f32.sin_cos(start + sweep * i.to_f32() / n.to_f32())
+        add_point(mut run, cx + rx * c, cy + ry * s)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stroking. All pieces wind the same way and tile without overlap at ordinary corners, so summed
+// coverage clamped to 1 is the coverage of their union, antialiased edges included.
+// ---------------------------------------------------------------------------------------------
+
+/// Unit direction and length.
+@derive(Copy)
+priv struct Dir { x: f32, y: f32, len: f32 }
+
+@inline
+priv fn dir_between(a: Pt, b: Pt) -> Dir {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len > 0.0 { Dir { x: dx / len, y: dy / len, len } } else { Dir { x: 1.0, y: 0.0, len: 0.0 } }
+}
+
+/// Offset points at a corner, both sides: where the incoming segment ends and the outgoing starts.
+@derive(Copy)
+priv struct Joint { l0: Pt, r0: Pt, l1: Pt, r1: Pt }
+
+/// Arc about `c` from `from` to `to`, turning by `sweep` against the coordinate sense.
+priv fn round_edges(mut out: Vec<Edge>, c: Pt, from: Pt, to: Pt, sweep: f32, hw: f32) {
+    let n = std.f32.clamp(std.f32.ceil(sweep * std.f32.sqrt(hw) * 2.5), 1.0, 256.0).to_u64()
+    let prev = from
+    if n > 1u64 {
+        let (s, k) = std.f32.sin_cos(sweep / n.to_f32())
+        let vx = from.x - c.x
+        let vy = from.y - c.y
+        for _ in 1u64..n {
+            let nx = vx * k + vy * s
+            vy = vy * k - vx * s
+            vx = nx
+            let q = Pt { x: c.x + vx, y: c.y + vy }
+            push_edge(mut out, prev, q)
+            prev = q
+        }
+    }
+    push_edge(mut out, prev, to)
+}
+
+priv fn joint(mut out: Vec<Edge>, p: Pt, d0: Dir, d1: Dir, hw: f32, join: u8) -> Joint {
+    let ax = 0.0 - d0.y * hw
+    let ay = d0.x * hw
+    let bx = 0.0 - d1.y * hw
+    let by = d1.x * hw
+    let j = Joint {
+        l0: Pt { x: p.x + ax, y: p.y + ay }, r0: Pt { x: p.x - ax, y: p.y - ay },
+        l1: Pt { x: p.x + bx, y: p.y + by }, r1: Pt { x: p.x - bx, y: p.y - by },
+    }
+    let cross = d0.x * d1.y - d0.y * d1.x
+    let dot = d0.x * d1.x + d0.y * d1.y
+    if std.f32.abs(cross) < 0.00001 && dot > 0.0 {
+        j.l1 = j.l0
+        j.r1 = j.r0
+        return j
+    }
+    let right = cross >= 0.0
+    let from = if right { j.r1 } else { j.l0 }
+    let to = if right { j.r0 } else { j.l1 }
+    let k = 1.0 + dot
+    // The two sides meet at one inner point if the segments are long enough for it.
+    let tiled = k > 0.001 && hw * std.f32.abs(cross) <= k * 0.5 * std.f32.min(d0.len, d1.len)
+    if tiled {
+        let s = if right { 1.0 / k } else { -1.0 / k }
+        let inner = Pt { x: p.x + (ax + bx) * s, y: p.y + (ay + by) * s }
+        if right { j.l0 = inner; j.l1 = inner } else { j.r0 = inner; j.r1 = inner }
+    } else {
+        push_edge(mut out, j.l0, p)
+        push_edge(mut out, p, j.r0)
+        push_edge(mut out, j.r1, p)
+        push_edge(mut out, p, j.l1)
+        push_edge(mut out, p, from)
+        push_edge(mut out, to, p)
+    }
+    // Canvas' default miter limit of 10.
+    if join == JOIN_MITER && k >= 0.02 {
+        let s = if right { -1.0 / k } else { 1.0 / k }
+        let tip = Pt { x: p.x + (ax + bx) * s, y: p.y + (ay + by) * s }
+        push_edge(mut out, from, tip)
+        push_edge(mut out, tip, to)
+    } else if join == JOIN_ROUND {
+        round_edges(mut out, p, from, to, std.f32.atan2(std.f32.abs(cross), dot), hw)
+    } else {
+        push_edge(mut out, from, to)
+    }
+    j
+}
+
+/// Closes a line end from `from` to `to`; `(dx, dy)` points away from the line.
+priv fn cap_edges(mut out: Vec<Edge>, p: Pt, from: Pt, to: Pt, dx: f32, dy: f32, hw: f32, cap: u8) {
+    if cap == CAP_ROUND {
+        round_edges(mut out, p, from, to, std.f32.PI, hw)
+    } else if cap == CAP_BUTT {
+        push_edge(mut out, from, to)
+    } else {
+        let a = Pt { x: from.x + dx * hw, y: from.y + dy * hw }
+        let b = Pt { x: to.x + dx * hw, y: to.y + dy * hw }
+        push_edge(mut out, from, a)
+        push_edge(mut out, a, b)
+        push_edge(mut out, b, to)
+    }
+}
+
+/// Outline of a polyline stroked `2 hw` wide. Points must differ from their neighbours.
+priv fn stroke_run(p: [Pt], ring: bool, hw: f32, cap0: u8, cap1: u8, join: u8, mut out: Vec<Edge>) {
+    let n = p.len()
+    if n < 2u64 { return }
+    let closed = ring && n > 2u64
+    let segs = if closed { n } else { n - 1u64 }
+    let d = dir_between(p[0], p[1])
+    let l = Pt { x: p[0].x - d.y * hw, y: p[0].y + d.x * hw }
+    let r = Pt { x: p[0].x + d.y * hw, y: p[0].y - d.x * hw }
+    let first = Joint { l0: l, r0: r, l1: l, r1: r }
+    if closed {
+        first = joint(mut out, p[0], dir_between(p[n - 1u64], p[0]), d, hw, join)
+        l = first.l1
+        r = first.r1
+    } else {
+        cap_edges(mut out, p[0], r, l, 0.0 - d.x, 0.0 - d.y, hw, cap0)
+    }
+    for i in 0u64..segs {
+        let last = i + 1u64 == segs
+        let q = if i + 1u64 == n { p[0] } else { p[i + 1u64] }
+        let j = first
+        let next = d
+        if !last {
+            next = dir_between(q, if i + 2u64 == n { p[0] } else { p[i + 2u64] })
+            j = joint(mut out, q, d, next, hw, join)
+        } else if !closed {
+            j.l0 = Pt { x: q.x - d.y * hw, y: q.y + d.x * hw }
+            j.r0 = Pt { x: q.x + d.y * hw, y: q.y - d.x * hw }
+            cap_edges(mut out, q, j.l0, j.r0, d.x, d.y, hw, cap1)
+        }
+        push_edge(mut out, l, j.l0)
+        push_edge(mut out, j.r0, r)
+        l = j.l1
+        r = j.r1
+        d = next
+    }
+}
+
+/// Strokes `g.run`, dashed when `dashes` has a positive sum. `cap0` and `cap1` are for the ends of
+/// the whole line, `cap` for the dashes between.
+priv fn stroke_path(mut g: Geom, closed: bool, dashes: [f32], hw: f32, cap: u8, cap0: u8, cap1: u8, join: u8) {
+    let n = g.run.len()
+    if n < 2u64 { return }
+    let total = 0.0f32
+    for d in dashes { total = if d >= 0.0 { total + d } else { std.f32.NAN } }
+    let segs = if closed && n > 2u64 { n } else { n - 1u64 }
+    let length = 0.0f32
+    if total > 0.0 {
+        for i in 0u64..segs { length = length + dir_between(g.run[i], g.run[(i + 1u64) % n]).len }
+    }
+    // Dashes too fine to see, or too many to be meant, are a solid line.
+    if !(total > 0.01) || !(length / total < 20000.0) {
+        stroke_run(g.run, closed, hw, cap0, cap1, join, mut g.edges)
+        return
+    }
+    let count = dashes.len()
+    let at = 0u64
+    let left = dashes[0]
+    let on = true
+    let start_cap = cap0
+    g.aux.clear()
+    g.aux.push(g.run[0])
+    for i in 0u64..segs {
+        let a = g.run[i]
+        let b = g.run[(i + 1u64) % n]
+        let d = dir_between(a, b)
+        let pos = 0.0f32
+        while d.len - pos > left {
+            pos = pos + left
+            let q = Pt { x: a.x + d.x * pos, y: a.y + d.y * pos }
+            if on {
+                add_point(mut g.aux, q.x, q.y)
+                // A dash of no length still shows its caps.
+                if g.aux.len() == 1u64 && cap != CAP_BUTT { g.aux.push(Pt { x: q.x + d.x * 0.001, y: q.y + d.y * 0.001 }) }
+                stroke_run(g.aux, false, hw, start_cap, cap, join, mut g.edges)
+                start_cap = cap
+            }
+            g.aux.clear()
+            if !on { g.aux.push(q) }
+            on = !on
+            at = (at + 1u64) % count
+            left = dashes[at]
+        }
+        left = left - (d.len - pos)
+        if on { add_point(mut g.aux, b.x, b.y) }
+    }
+    if on { stroke_run(g.aux, false, hw, start_cap, cap1, join, mut g.edges) }
+}
+
+/// Cuts `by` off the start of `run` and returns the direction there, pointing into the line.
+priv fn trim_start(mut run: Vec<Pt>, by: f32) -> Dir {
+    let left = by
+    let i = 0u64
+    while i + 1u64 < run.len() {
+        let a = run[i]
+        let d = dir_between(a, run[i + 1u64])
+        if d.len > left {
+            run[i] = Pt { x: a.x + d.x * left, y: a.y + d.y * left }
+            run.drop_front(i)
+            return d
+        }
+        left = left - d.len
+        i = i + 1u64
+    }
+    Dir { x: 1.0, y: 0.0, len: 0.0 }
+}
+
+/// The same at the end; the direction points back into the line.
+priv fn trim_end(mut run: Vec<Pt>, by: f32) -> Dir {
+    let left = by
+    while run.len() > 1u64 {
+        let n = run.len()
+        let a = run[n - 1u64]
+        let d = dir_between(a, run[n - 2u64])
+        if d.len > left {
+            run[n - 1u64] = Pt { x: a.x + d.x * left, y: a.y + d.y * left }
+            return d
+        }
+        left = left - d.len
+        run.truncate(n - 1u64)
+    }
+    Dir { x: 1.0, y: 0.0, len: 0.0 }
+}
+
+/// A Motion Canvas arrowhead: `size` long and twice as wide, wound like the strokes. `d` points
+/// from the tip back into the line.
+priv fn arrow_edges(mut out: Vec<Edge>, tip: Pt, d: Dir, size: f32) {
+    let bx = tip.x + d.x * size
+    let by = tip.y + d.y * size
+    let a = Pt { x: bx - d.y * size, y: by + d.x * size }
+    let b = Pt { x: bx + d.y * size, y: by - d.x * size }
+    push_edge(mut out, tip, a)
+    push_edge(mut out, a, b)
+    push_edge(mut out, b, tip)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coverage
+// ---------------------------------------------------------------------------------------------
+
+/// Accumulates `edges[from..to]`, mapped by `p * s + (ox, oy)`, over a `w` x `h` surface.
+/// `cover_row` must then be called once for every row.
+priv fn cover_build(mut g: Geom, from: u64, to: u64, s: f32, ox: f32, oy: f32, w: u64, h: u64) {
+    g.stride = w + 3u64
+    g.w = w
+    let need = g.stride * h
+    if g.accum.len() < need { g.accum = Vec.filled<f32>(need, 0.0) }
+    g.lo.clear()
+    g.hi.clear()
+    for _ in 0u64..h { g.lo.push(std.u32.MAX); g.hi.push(0u32) }
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    for i in from..to {
+        let e = g.edges[i]
+        cover_edge(mut g, e.x0 * s + ox, e.y0 * s + oy, e.x1 * s + ox, e.y1 * s + oy, fw, fh)
+    }
+}
+
+/// Clips an edge to the surface. What is left of it still counts, so it slides onto column 0.
+priv fn cover_edge(mut g: Geom, ax: f32, ay: f32, bx: f32, by: f32, w: f32, h: f32) {
+    let down = ay < by
+    let dir = if down { 1.0f32 } else { -1.0f32 }
+    let x0 = if down { ax } else { bx }
+    let y0 = if down { ay } else { by }
+    let x1 = if down { bx } else { ax }
+    let y1 = if down { by } else { ay }
+    if !(y1 > 0.0) || !(y0 < h) || !(y1 > y0) { return }
+    let slope = (x1 - x0) / (y1 - y0)
+    if y0 < 0.0 { x0 = x0 - slope * y0; y0 = 0.0 }
+    if y1 > h { x1 = x0 + slope * (h - y0); y1 = h }
+    if x0 >= 0.0 && x1 >= 0.0 && x0 <= w && x1 <= w {
+        cover_span(mut g, x0, y0, x1, y1, dir, w)
+    } else if x0 <= 0.0 && x1 <= 0.0 {
+        cover_span(mut g, 0.0, y0, 0.0, y1, dir, w)
+    } else if x0 >= w && x1 >= w {
+        cover_span(mut g, w, y0, w, y1, dir, w)
+    } else {
+        let at0 = std.f32.max(std.f32.min(y0 - x0 / slope, y1), y0)
+        let atw = std.f32.max(std.f32.min(y0 + (w - x0) / slope, y1), y0)
+        let ca = std.f32.clamp(x0, 0.0, w)
+        let cb = std.f32.clamp(x1, 0.0, w)
+        if slope > 0.0 {
+            cover_span(mut g, 0.0, y0, 0.0, at0, dir, w)
+            cover_span(mut g, ca, at0, cb, atw, dir, w)
+            cover_span(mut g, w, atw, w, y1, dir, w)
+        } else {
+            cover_span(mut g, w, y0, w, atw, dir, w)
+            cover_span(mut g, ca, atw, cb, at0, dir, w)
+            cover_span(mut g, 0.0, at0, 0.0, y1, dir, w)
+        }
+    }
+}
+
+priv fn cover_span(mut g: Geom, x0: f32, y0: f32, x1: f32, y1: f32, dir: f32, w: f32) {
+    if !(y1 > y0) { return }
+    let slope = (x1 - x0) / (y1 - y0)
+    let x = x0
+    let last = std.num.min(std.f32.ceil(y1).to_u64(), g.lo.len())
+    for row in y0.to_u64()..last {
+        let ry = row.to_f32()
+        let dy = std.f32.min(ry + 1.0, y1) - std.f32.max(ry, y0)
+        let next = std.f32.max(std.f32.min(x + slope * dy, w), 0.0)
+        let end = add_cells(mut g.accum, row * g.stride, x, next, dy * dir)
+        let first = std.f32.min(x, next).to_u32()
+        if first < g.lo[row] { g.lo[row] = first }
+        if end > g.hi[row] { g.hi[row] = end }
+        x = next
+    }
+}
+
+/// Spreads the signed height `d` of an edge that crosses one row from `x` to `next` over the cells
+/// it passes, as differences a running sum turns to coverage. Returns the end of those cells.
+@inline(always) @overflow(wrap)
+priv fn add_cells(mut acc: [f32], base: u64, x: f32, next: f32, d: f32) -> u32 {
+    let lx = std.f32.min(x, next)
+    let rx = std.f32.max(x, next)
+    let l = std.f32.floor(lx)
+    let c = std.f32.ceil(rx)
+    let li = l.to_u64()
+    let ci = c.to_u64()
+    if ci <= li + 1u64 {
+        let m = 0.5 * (x + next) - l
+        acc[base + li] = acc[base + li] + d - d * m
+        acc[base + li + 1u64] = acc[base + li + 1u64] + d * m
+        return (li + 2u64).to_u32()
+    }
+    let s = 1.0 / (rx - lx)
+    let lf = lx - l
+    let a0 = 0.5 * s * (1.0 - lf) * (1.0 - lf)
+    let rf = rx - c + 1.0
+    let am = 0.5 * s * rf * rf
+    acc[base + li] = acc[base + li] + d * a0
+    if ci == li + 2u64 {
+        acc[base + li + 1u64] = acc[base + li + 1u64] + d * (1.0 - a0 - am)
+    } else {
+        let a1 = s * (1.5 - lf)
+        acc[base + li + 1u64] = acc[base + li + 1u64] + d * (a1 - a0)
+        for xi in li + 2u64..ci - 1u64 { acc[base + xi] = acc[base + xi] + d * s }
+        let a2 = a1 + (ci - li - 3u64).to_f32() * s
+        acc[base + ci - 1u64] = acc[base + ci - 1u64] + d * (1.0 - a2 - am)
+    }
+    acc[base + ci] = acc[base + ci] + d * am
+    (ci + 1u64).to_u32()
+}
+
+@inline(always)
+priv fn sum_cov(sum: f32) -> u32 { (std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u32() }
+
+/// Writes the coverage of row `y` to `out[a..b]` and returns `(a, b)`; the rest of the row is empty.
+/// Clears the row for the next shape.
+@overflow(wrap)
+priv fn cover_row(mut g: Geom, y: u64, mut out: [u8]) -> (u64, u64) {
+    let a = g.lo[y].to_u64()
+    let end = g.hi[y].to_u64()
+    if end <= a { return (0u64, 0u64) }
+    let base = y * g.stride
+    let b = std.num.max(std.num.min(end, g.w), a)
+    let zero = std.simd.f32x4.splat(0.0)
+    let sum = 0.0f32
+    let v = 0u32
+    let i = a
+    while i + 4u64 <= b {
+        let c = std.simd.f32x4.load_slice(g.accum, base + i)
+        if std.simd.f32x4.reduce_max(std.simd.f32x4.abs(c)) == 0.0 {
+            std.bytes.store_u32_le_slice(mut out, i, v * 0x01010101u32)
+        } else {
+            let s0 = sum + std.simd.f32x4.lane(c, 0u64)
+            let s1 = s0 + std.simd.f32x4.lane(c, 1u64)
+            let s2 = s1 + std.simd.f32x4.lane(c, 2u64)
+            sum = s2 + std.simd.f32x4.lane(c, 3u64)
+            v = sum_cov(sum)
+            std.bytes.store_u32_le_slice(mut out, i, sum_cov(s0) | (sum_cov(s1) << 8u32) | (sum_cov(s2) << 16u32) | (v << 24u32))
+            std.simd.f32x4.store_slice(zero, mut g.accum, base + i)
+        }
+        i = i + 4u64
+    }
+    while i < end {
+        sum = sum + g.accum[base + i]
+        g.accum[base + i] = 0.0
+        if i < b { out[i] = sum_cov(sum).to_u8() }
+        i = i + 1u64
+    }
+    (a, b)
+}
+
+/// Bounding box of `edges[from..to]`. Horizontal edges are never stored, but their ends belong to others.
+priv fn edge_box(edges: [Edge], from: u64, to: u64) -> (f32, f32, f32, f32) {
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = std.f32.NEG_INFINITY
+    let y1 = std.f32.NEG_INFINITY
+    for i in from..to {
+        let e = edges[i]
+        x0 = std.f32.min(x0, std.f32.min(e.x0, e.x1))
+        x1 = std.f32.max(x1, std.f32.max(e.x0, e.x1))
+        y0 = std.f32.min(y0, std.f32.min(e.y0, e.y1))
+        y1 = std.f32.max(y1, std.f32.max(e.y0, e.y1))
+    }
+    (x0, y0, x1, y1)
+}

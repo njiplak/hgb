@@ -1,0 +1,138 @@
+namespace hgb
+
+/// Families of `DLR1` text (docs/MOTION_CANVAS_CONTRACT.md).
+pub const SANS: u8 = 0
+pub const MONO: u8 = 1
+pub const MATH: u8 = 2
+
+/// A font file, and what it is used for: static fonts have one weight, variable ones several.
+pub struct FaceFile { path: str, family: u8, italic: bool, weights: Vec<u16>, bytes: Vec<u8> }
+
+/// The three Inter faces, which are all that Remotion uses, and the families of Motion Canvas.
+pub struct Fonts { regular: Vec<u8>, semibold: Vec<u8>, extrabold: Vec<u8>, faces: Vec<FaceFile> }
+
+priv const SANS_FONT: str = "assets/fonts/InterVariable.ttf"
+priv const SUPPLEMENTAL: str = "/System/Library/Fonts/Supplemental"
+
+pub fn Fonts.load(dir: str, engine: Engine, sans: str) -> Fonts needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let f = Fonts {
+        regular: std.sys.Fs.read(std.path.join(dir, "Inter_400Regular.ttf"))?,
+        semibold: std.sys.Fs.read(std.path.join(dir, "Inter_600SemiBold.ttf"))?,
+        extrabold: std.sys.Fs.read(std.path.join(dir, "Inter_800ExtraBold.ttf"))?,
+        faces: [],
+    }
+    if engine == .Remotion { return f }
+    // Inter's variable font: `Inter` in a browser that has it installed.
+    f.faces.push(read_face(or_default(sans, SANS_FONT), SANS, false, [400, 500, 600, 700, 800])?)
+    for (path, weight) in mono_fonts()? { f.faces.push(read_face(path, MONO, false, [weight])?) }
+    let stix = std.sys.Fs.exists(std.path.join(SUPPLEMENTAL, "STIXTwoText.ttf"))?
+    let (upright, italic) = if stix { ("STIXTwoText.ttf", "STIXTwoText-Italic.ttf") } else { ("Georgia.ttf", "Georgia Italic.ttf") }
+    f.faces.push(read_face(std.path.join(SUPPLEMENTAL, upright), MATH, false, [400])?)
+    f.faces.push(read_face(std.path.join(SUPPLEMENTAL, italic), MATH, true, [400])?)
+    f
+}
+
+/// JetBrains Mono from the user's or the system's font folder, whichever build has all four
+/// weights; without one, Courier New, which every Mac has.
+priv fn mono_fonts() -> Vec<(str, u16)> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    for dir in [std.path.join(home, "Library/Fonts"), "/Library/Fonts"] {
+        for name in ["JetBrainsMonoNLNerdFont", "JetBrainsMonoNL", "JetBrainsMonoNerdFont", "JetBrainsMono"] {
+            let found: Vec<(str, u16)> = []
+            for (style, weight) in [("Regular", 400u16), ("Medium", 500u16), ("SemiBold", 600u16), ("Bold", 700u16)] {
+                let path = std.path.join(dir, "$name-$style.ttf")
+                if std.sys.Fs.exists(path)? { found.push((path, weight)) }
+            }
+            if found.len() == 4 { return found }
+        }
+    }
+    let (regular, bold) = (std.path.join(SUPPLEMENTAL, "Courier New.ttf"), std.path.join(SUPPLEMENTAL, "Courier New Bold.ttf"))
+    [(regular.clone(), 400u16), (regular, 500u16), (bold.clone(), 600u16), (bold, 700u16)]
+}
+
+priv fn read_face(path: str, family: u8, italic: bool, weights: [u16]) -> FaceFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    FaceFile { path: path.clone(), family, italic, weights: weights.to_vec(), bytes: std.sys.Fs.read(path)? }
+}
+
+priv fn Fonts.metrics(f: Fonts) -> scene_layout.FontSet fails { AppError } {
+    try { scene_layout.FontSet.from_bytes(f.regular, f.semibold, f.extrabold)? } catch {
+        e => fail AppError { text: "unusable font: $e" }
+    }
+}
+
+priv fn Fonts.rasterizer(f: Fonts, engine: Engine) -> raster.Rasterizer fails { AppError } {
+    let atlas = try { raster.FontAtlas.from_bytes(f.regular, f.semibold, f.extrabold)? } catch {
+        _ => fail AppError { text: "unusable font" }
+    }
+    if engine == .MotionCanvas {
+        for face in f.faces {
+            for w in face.weights {
+                try { atlas.add_face(face.family, w, face.italic, face.bytes)? } catch {
+                    _ => fail AppError { text: "unusable font ${face.path}" }
+                }
+            }
+        }
+    }
+    raster.Rasterizer.new(move atlas)
+}
+
+/// The same commands in the rasterizer's types.
+pub fn to_raster(move list: scene_layout.DrawList) -> raster.DrawList {
+    let scene_layout.DrawList { cmds } = move list
+    let out = raster.DrawList { cmds: Vec.with_capacity<raster.DrawCmd>(cmds.len()) }
+    for c in move cmds { out.push(to_raster_cmd(move c)) }
+    out
+}
+
+priv fn to_raster_cmd(move c: scene_layout.DrawCmd) -> raster.DrawCmd {
+    match move c {
+        .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty } =>
+            .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty },
+        .PopLayer => .PopLayer,
+        .BoxShadow { x, y, w, h, radius, dx, dy, blur, spread, color } =>
+            .BoxShadow { x, y, w, h, radius, dx, dy, blur, spread, color },
+        .FillRect { x, y, w, h, radius, color } => .FillRect { x, y, w, h, radius, color },
+        .FillLinearGradient { x, y, w, h, radius, angle_deg, stops } => {
+            let out = Vec.with_capacity<raster.GradStop>(stops.len())
+            for s in stops { out.push(raster.GradStop { pos: s.pos, color: s.color }) }
+            .FillLinearGradient { x, y, w, h, radius, angle_deg, stops: move out }
+        },
+        .StrokeRect { x, y, w, h, radius, border_width, color } =>
+            .StrokeRect { x, y, w, h, radius, border_width, color },
+        .TextRun { x, y_baseline, font_size, font_weight, color, text } =>
+            .TextRun { x, y_baseline, font_size, font_weight, color, text: move text },
+    }
+}
+
+/// Everything a thread needs to paint scenes of one engine. Glyphs, layers and scratch space are
+/// reused from scene to scene.
+pub struct Painter { priv engine: Engine, priv metrics: scene_layout.FontSet, priv r: raster.Rasterizer, priv list: raster.DrawList }
+
+pub fn Painter.new(engine: Engine, fonts: Fonts) -> Painter fails { AppError } {
+    Painter { engine, metrics: fonts.metrics()?, r: fonts.rasterizer(engine)?, list: raster.DrawList.new() }
+}
+
+/// Paints one scene as `JsEngine.render_frame` wrote it over a cleared canvas.
+pub fn Painter.paint(mut p: Painter, scene: [u8], mut canvas: raster.Canvas) fails { AppError } {
+    match p.engine {
+        .Remotion => {
+            let list = try { scene_layout.layout_sir(scene, p.metrics)? } catch {
+                e => fail AppError { text: "layout failed: $e" }
+            }
+            canvas.clear(0)
+            p.r.render(to_raster(move list), mut canvas)
+        },
+        .MotionCanvas => {
+            try { raster.decode_dlr1_into(scene, mut p.list)? } catch {
+                std.Malformed { at } => fail AppError { text: "damaged draw list at byte $at" }
+            }
+            canvas.clear(0x000000ff)
+            p.r.render(p.list, mut canvas)
+        },
+    }
+}
+
+/// Hash of one scene, to find held frames.
+pub fn scene_hash(engine: Engine, scene: [u8]) -> u64 {
+    match engine { .Remotion => scene_layout.hash_sir(scene), .MotionCanvas => raster.hash_dlr1(scene) }
+}

@@ -1,0 +1,26 @@
+Package {
+    name: "hgb"
+    version: "0.1.0"
+    entry: "hgb.main"
+    deps: [
+        Dep { name: "scene_layout" }
+        Dep { name: "raster" }
+    ]
+    ffi: Ffi {
+        symbols: ["qjs_*", "mc_*", "venc_*"]
+        common: Link {
+            c_sources: [
+                "csrc/qjs_bridge.c"
+                "csrc/mc_bridge.c"
+                "csrc/video_enc.c"
+                "vendor/quickjs/quickjs.c"
+                "vendor/quickjs/libregexp.c"
+                "vendor/quickjs/libunicode.c"
+                "vendor/quickjs/dtoa.c"
+            ]
+            include_dirs: ["csrc", "vendor/quickjs"]
+            c_flags: ["-O2"]
+        }
+        macos: Link { frameworks: ["VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation", "Accelerate", "AudioToolbox", "CoreText", "CoreGraphics"] }
+    }
+}

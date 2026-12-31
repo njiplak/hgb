@@ -1,0 +1,776 @@
+namespace scene_layout
+
+/// Border box of a node, relative to its parent's border box.
+@derive(Copy) struct NodeRect { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+/// Inline content placed in a container: a run of text, or an inline-block
+/// (`atomic`, whose position is in its own `NodeRect`).
+struct InlineItem { node: u64, atomic: bool, x: f64, y_baseline: f64, text: str }
+
+/// Content-box widths of a node's contents.
+@derive(Copy) struct Intrinsic { min: f64, max: f64 }
+
+/// Decoded nodes plus their child lists: `kids[kid_start[n]..kid_start[n + 1]]`.
+struct Scene { doc: SceneDoc, kids: Vec<u64>, kid_start: Vec<u64> }
+
+/// The result of layout and the caches that keep nested layout linear.
+struct LayoutState {
+    rects: Vec<NodeRect>,
+    inline: Vec<Vec<InlineItem>>,
+    priv intrinsic: Vec<Option<Intrinsic>>,
+    /// Auto height last measured, and the width it was measured at.
+    priv measured: Vec<Option<(f64, f64)>>,
+    /// Width and height arguments of the last placement.
+    priv placed: Vec<Option<(f64, f64)>>,
+}
+
+/// Unset length: an auto size or an indefinite container height.
+const UNSET: f64 = std.f64.NAN
+
+fn unset(x: f64) -> bool { x != x }
+priv fn magnitude(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+priv fn or_else(x: f64, fallback: f64) -> f64 { if unset(x) { fallback } else { x } }
+
+fn Scene.new(move doc: SceneDoc) -> Scene {
+    let n = doc.nodes.len()
+    let start = Vec.filled<u64>(n + 1, 0)
+    for node in doc.nodes {
+        if node.parent >= 0 {
+            let p = node.parent.to_u64() + 1
+            start[p] = start[p] + 1
+        }
+    }
+    for i in 0..n { start[i + 1] = start[i + 1] + start[i] }
+    let kids = Vec.filled<u64>(start[n], 0)
+    let next = start.clone()
+    for i in 0..n {
+        let parent = doc.nodes[i].parent
+        if parent >= 0 {
+            let p = parent.to_u64()
+            kids[next[p]] = i
+            next[p] = next[p] + 1
+        }
+    }
+    Scene { doc: move doc, kids: move kids, kid_start: move start }
+}
+
+fn Scene.node(s: Scene, n: u64) -> view SceneNode { s.doc.nodes[n] }
+fn Scene.children(s: Scene, n: u64) -> [u64] { s.kids.view_of()[s.kid_start[n]..s.kid_start[n + 1]] }
+
+/// Laid out by its parent's flow: not hidden, absolute, or collapsed whitespace.
+/// `alone` says that text would form a box of its own, as in a flex container.
+priv fn in_flow(n: SceneNode, alone: bool) -> bool {
+    if n.display == Display.None || n.position == Position.Absolute { return false }
+    !(alone && n.kind == NodeKind.Text && is_blank(n.text))
+}
+fn is_inline(n: SceneNode) -> bool { n.kind == NodeKind.Text || n.display == Display.InlineBlock }
+
+// Box model. Every width and height below is a border-box size.
+
+priv fn edge_left(n: SceneNode) -> f64 { n.pad_left.to_f64() + n.border_width.to_f64() }
+priv fn edge_top(n: SceneNode) -> f64 { n.pad_top.to_f64() + n.border_width.to_f64() }
+priv fn edges_x(n: SceneNode) -> f64 { edge_left(n) + n.pad_right.to_f64() + n.border_width.to_f64() }
+priv fn edges_y(n: SceneNode) -> f64 { edge_top(n) + n.pad_bottom.to_f64() + n.border_width.to_f64() }
+priv fn margins_x(n: SceneNode) -> f64 { n.margin_left.to_f64() + n.margin_right.to_f64() }
+priv fn margins_y(n: SceneNode) -> f64 { n.margin_top.to_f64() + n.margin_bottom.to_f64() }
+
+priv fn border_box(n: SceneNode, size: f64, edges: f64) -> f64 {
+    if n.box_sizing == BoxSizing.BorderBox { std.f64.max(size, edges) } else { size + edges }
+}
+
+/// Resolves a length against `base`; unset for `Auto` and for a percentage of an unset base.
+priv fn resolve(n: SceneNode, d: Dim, base: f64, edges: f64) -> f64 {
+    match d {
+        Dim.Auto => UNSET,
+        Dim.Px { v } => border_box(n, v.to_f64(), edges),
+        Dim.Percent { v } => if unset(base) { UNSET } else { border_box(n, base * v.to_f64() / 100.0, edges) },
+    }
+}
+
+priv fn max_width_of(n: SceneNode) -> f64 {
+    if unset(n.max_width.to_f64()) { std.f64.INFINITY } else { border_box(n, n.max_width.to_f64(), edges_x(n)) }
+}
+priv fn clamp_width(n: SceneNode, w: f64) -> f64 {
+    std.f64.max(std.f64.min(w, max_width_of(n)), edges_x(n))
+}
+priv fn width_of(n: SceneNode, base: f64) -> f64 {
+    let w = resolve(n, n.width, base, edges_x(n))
+    if unset(w) { w } else { clamp_width(n, w) }
+}
+priv fn height_of(n: SceneNode, base: f64) -> f64 { resolve(n, n.height, base, edges_y(n)) }
+
+// Intrinsic widths.
+
+priv fn content_widths(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64) -> Intrinsic {
+    if st.intrinsic[n] is .Some(known) { return known }
+    let node = s.node(n)
+    let out = Intrinsic { min: 0.0, max: 0.0 }
+    if node.kind == NodeKind.Text {
+        out = inline_widths(mut st, s, fonts, [n])
+    } else if node.display == Display.Flex {
+        let sum = node.flex_direction == FlexDirection.Row
+        let count: u64 = 0
+        for c in s.children(n) {
+            if !in_flow(s.node(c), true) { continue }
+            let w = outer_widths(mut st, s, fonts, c)
+            if sum { out.max = out.max + w.max } else { out.max = std.f64.max(out.max, w.max) }
+            if sum && !node.flex_wrap { out.min = out.min + w.min } else { out.min = std.f64.max(out.min, w.min) }
+            count = count + 1
+        }
+        if sum && count > 1 {
+            let gaps = node.col_gap.to_f64() * (count - 1).to_f64()
+            out.max = out.max + gaps
+            if !node.flex_wrap { out.min = out.min + gaps }
+        }
+    } else {
+        let run: Vec<u64> = []
+        for c in s.children(n) {
+            let child = s.node(c)
+            if !in_flow(child, false) { continue }
+            if is_inline(child) {
+                run.push(c)
+                continue
+            }
+            let line = inline_widths(mut st, s, fonts, run)
+            run.clear()
+            let w = outer_widths(mut st, s, fonts, c)
+            out.min = std.f64.max(out.min, std.f64.max(line.min, w.min))
+            out.max = std.f64.max(out.max, std.f64.max(line.max, w.max))
+        }
+        let line = inline_widths(mut st, s, fonts, run)
+        out.min = std.f64.max(out.min, line.min)
+        out.max = std.f64.max(out.max, line.max)
+    }
+    st.intrinsic[n] = .Some(out)
+    out
+}
+
+/// What a node adds to its container's intrinsic widths, margins included.
+priv fn outer_widths(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64) -> Intrinsic {
+    let node = s.node(n)
+    let margins = margins_x(node)
+    let fixed = width_of(node, UNSET)
+    if !unset(fixed) { return Intrinsic { min: fixed + margins, max: fixed + margins } }
+    let w = content_widths(mut st, s, fonts, n)
+    Intrinsic {
+        min: clamp_width(node, w.min + edges_x(node)) + margins,
+        max: clamp_width(node, w.max + edges_x(node)) + margins,
+    }
+}
+
+priv fn inline_widths(mut st: LayoutState, s: Scene, fonts: FontSet, items: [u64]) -> Intrinsic {
+    if items.is_empty() { return Intrinsic { min: 0.0, max: 0.0 } }
+    let narrow = InlineRun.new()
+    let wide = InlineRun.new()
+    for c in items {
+        let child = s.node(c)
+        if child.kind == NodeKind.Text {
+            narrow.push_text(fonts, c, child.text, child.font_size, child.font_weight)
+            wide.push_text(fonts, c, child.text, child.font_size, child.font_weight)
+        } else {
+            let w = outer_widths(mut st, s, fonts, c)
+            narrow.push_atomic(c, w.min)
+            wide.push_atomic(c, w.max)
+        }
+    }
+    Intrinsic { min: narrow.min_content(fonts), max: wide.max_content(fonts) }
+}
+
+/// Shrink-to-fit width in `available` px (margins already taken off).
+priv fn fit_width(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, available: f64) -> f64 {
+    let node = s.node(n)
+    let w = content_widths(mut st, s, fonts, n)
+    let edges = edges_x(node)
+    clamp_width(node, std.f64.min(w.max + edges, std.f64.max(w.min + edges, available)))
+}
+
+// Layout.
+
+/// Lays out the whole scene; root nodes use the canvas as their container.
+fn layout_scene(s: Scene, fonts: FontSet) -> LayoutState {
+    let n = s.doc.nodes.len()
+    let st = LayoutState {
+        rects: Vec.filled<NodeRect>(n, NodeRect {}),
+        inline: Vec.with_capacity<Vec<InlineItem>>(n),
+        intrinsic: Vec.filled<Option<Intrinsic>>(n, .None),
+        measured: Vec.filled<Option<(f64, f64)>>(n, .None),
+        placed: Vec.filled<Option<(f64, f64)>>(n, .None),
+    }
+    for _ in 0..n { st.inline.push([]) }
+    let cw = s.doc.width.to_f64()
+    let ch = s.doc.height.to_f64()
+    for i in 0..n {
+        let node = s.node(i)
+        if node.parent >= 0 || node.display == Display.None { continue }
+        if node.position == Position.Absolute {
+            place_absolute(mut st, s, fonts, i, NodeRect { w: cw, h: ch })
+            continue
+        }
+        let w = or_else(width_of(node, cw), clamp_width(node, cw - margins_x(node)))
+        layout_node(mut st, s, fonts, i, w, height_of(node, ch), true)
+        put(mut st, s, i, node.margin_left.to_f64(), node.margin_top.to_f64())
+    }
+    st
+}
+
+/// Sets a node's in-flow position, plus its relative offset.
+priv fn put(mut st: LayoutState, s: Scene, n: u64, x: f64, y: f64) {
+    let node = s.node(n)
+    let dx = or_else(node.left.to_f64(), or_else(-node.right.to_f64(), 0.0))
+    let dy = or_else(node.top.to_f64(), or_else(-node.bottom.to_f64(), 0.0))
+    st.rects[n].x = x + dx
+    st.rects[n].y = y + dy
+}
+
+priv fn same(a: (f64, f64), w: f64, h: f64) -> bool { a.0 == w && (a.1 == h || (unset(a.1) && unset(h))) }
+
+/// Lays out a node of width `w` and height `h` (unset = from content) and gives
+/// its height. Without `place` this only measures and records no positions.
+priv fn layout_node(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, w: f64, h: f64, place: bool) -> f64 {
+    if place {
+        if st.placed[n] is .Some(key) { if same(key, w, h) { return st.rects[n].h } }
+        st.inline[n].clear()
+    } else {
+        if !unset(h) { return h }
+        if st.measured[n] is .Some(known) { if known.0 == w { return known.1 } }
+    }
+    let node = s.node(n)
+    let inner_w = std.f64.max(w - edges_x(node), 0.0)
+    let inner_h = if unset(h) { UNSET } else { std.f64.max(h - edges_y(node), 0.0) }
+    let content = if node.kind == NodeKind.Text {
+        layout_inline(mut st, s, fonts, n, [n], inner_w, inner_h, 0.0, place)
+    } else if node.display == Display.Flex {
+        layout_flex(mut st, s, fonts, n, inner_w, inner_h, place)
+    } else {
+        layout_block(mut st, s, fonts, n, inner_w, inner_h, place)
+    }
+    let height = or_else(h, content + edges_y(node))
+    if unset(h) { st.measured[n] = .Some((w, height)) }
+    if place {
+        st.placed[n] = .Some((w, h))
+        st.rects[n].w = w
+        st.rects[n].h = height
+        let border = node.border_width.to_f64()
+        let padding_box = NodeRect { x: border, y: border, w: w - 2.0 * border, h: height - 2.0 * border }
+        for c in s.children(n) {
+            let child = s.node(c)
+            if child.display == Display.None || child.position != Position.Absolute { continue }
+            place_absolute(mut st, s, fonts, c, padding_box)
+            if node.display == Display.Flex { place_static_flex(mut st, s, n, c, w, height) }
+        }
+    }
+    height
+}
+
+/// Sizes and positions an absolute node in its containing block `cb`. An axis with
+/// no inset keeps the static position that the parent's flow left in `rects`.
+priv fn place_absolute(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, cb: NodeRect) {
+    let node = s.node(n)
+    let left = node.left.to_f64()
+    let right = node.right.to_f64()
+    let top = node.top.to_f64()
+    let bottom = node.bottom.to_f64()
+    let w = width_of(node, cb.w)
+    if unset(w) {
+        let available = cb.w - or_else(left, 0.0) - or_else(right, 0.0) - margins_x(node)
+        w = if unset(left) || unset(right) {
+            fit_width(mut st, s, fonts, n, available)
+        } else {
+            clamp_width(node, available)
+        }
+    }
+    let h = height_of(node, cb.h)
+    if unset(h) && !unset(top) && !unset(bottom) {
+        h = std.f64.max(cb.h - top - bottom - margins_y(node), edges_y(node))
+    }
+    let height = layout_node(mut st, s, fonts, n, w, h, true)
+    if !unset(left) {
+        st.rects[n].x = cb.x + left + node.margin_left.to_f64()
+    } else if !unset(right) {
+        st.rects[n].x = cb.x + cb.w - right - node.margin_right.to_f64() - w
+    }
+    if !unset(top) {
+        st.rects[n].y = cb.y + top + node.margin_top.to_f64()
+    } else if !unset(bottom) {
+        st.rects[n].y = cb.y + cb.h - bottom - node.margin_bottom.to_f64() - height
+    }
+}
+
+/// Static position in a flex container: where the node would sit as the only item.
+priv fn place_static_flex(mut st: LayoutState, s: Scene, parent: u64, n: u64, w: f64, h: f64) {
+    let p = s.node(parent)
+    let node = s.node(n)
+    let main: f64 = match p.justify_content {
+        JustifyContent.Center => 0.5,
+        JustifyContent.FlexEnd => 1.0,
+        JustifyContent.FlexStart | JustifyContent.SpaceBetween => 0.0,
+    }
+    let cross: f64 = match p.align_items {
+        AlignItems.Center => 0.5,
+        AlignItems.FlexEnd => 1.0,
+        AlignItems.FlexStart | AlignItems.Stretch => 0.0,
+    }
+    let row = p.flex_direction == FlexDirection.Row
+    let r = st.rects[n]
+    if unset(node.left.to_f64()) && unset(node.right.to_f64()) {
+        let free = w - edges_x(p) - r.w - margins_x(node)
+        st.rects[n].x = edge_left(p) + node.margin_left.to_f64() + free * (if row { main } else { cross })
+    }
+    if unset(node.top.to_f64()) && unset(node.bottom.to_f64()) {
+        let free = h - edges_y(p) - r.h - margins_y(node)
+        st.rects[n].y = edge_top(p) + node.margin_top.to_f64() + free * (if row { cross } else { main })
+    }
+}
+
+// Block flow.
+
+/// Adjoining vertical margins: the largest positive plus the most negative one.
+@derive(Copy) struct Margin { pos: f64 = 0.0, neg: f64 = 0.0 }
+
+priv fn Margin.join(a: Margin, b: Margin) -> Margin {
+    Margin { pos: std.f64.max(a.pos, b.pos), neg: std.f64.min(a.neg, b.neg) }
+}
+priv fn Margin.add(a: Margin, px: f32) -> Margin {
+    a.join(Margin { pos: std.f64.max(px.to_f64(), 0.0), neg: std.f64.min(px.to_f64(), 0.0) })
+}
+priv fn Margin.total(m: Margin) -> f64 { m.pos + m.neg }
+
+/// Whether the node's margins may collapse with those of its children.
+priv fn collapses(s: Scene, n: u64) -> bool {
+    let node = s.node(n)
+    if node.parent < 0 || node.kind == NodeKind.Text { return false }
+    node.display == Display.Block && node.position != Position.Absolute
+        && s.node(node.parent.to_u64()).display != Display.Flex
+}
+priv fn open_top(s: Scene, n: u64) -> bool { collapses(s, n) && edge_top(s.node(n)) == 0.0 }
+priv fn open_bottom(s: Scene, n: u64) -> bool {
+    let node = s.node(n)
+    collapses(s, n) && edges_y(node) == edge_top(node) && node.height == Dim.Auto
+}
+
+/// A block with no height of its own, whose top and bottom margins touch.
+priv fn is_empty_block(s: Scene, n: u64) -> bool {
+    if !open_top(s, n) || !open_bottom(s, n) { return false }
+    for c in s.children(n) {
+        if in_flow(s.node(c), true) && (is_inline(s.node(c)) || !is_empty_block(s, c)) { return false }
+    }
+    true
+}
+
+priv fn top_margin(s: Scene, n: u64) -> Margin {
+    let m = Margin {}.add(s.node(n).margin_top)
+    if !open_top(s, n) { return m }
+    for c in s.children(n) {
+        if !in_flow(s.node(c), true) { continue }
+        if is_inline(s.node(c)) { break }
+        m = m.join(top_margin(s, c))
+        if !is_empty_block(s, c) { break }
+        m = m.join(bottom_margin(s, c))
+    }
+    m
+}
+
+priv fn bottom_margin(s: Scene, n: u64) -> Margin {
+    let m = Margin {}.add(s.node(n).margin_bottom)
+    if !open_bottom(s, n) { return m }
+    let kids = s.children(n)
+    let i = kids.len()
+    while i > 0 {
+        i = i - 1
+        let c = kids[i]
+        if !in_flow(s.node(c), true) { continue }
+        if is_inline(s.node(c)) { break }
+        m = m.join(bottom_margin(s, c))
+        if !is_empty_block(s, c) { break }
+        m = m.join(top_margin(s, c))
+    }
+    m
+}
+
+priv fn layout_block(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, inner_w: f64, inner_h: f64, place: bool) -> f64 {
+    let node = s.node(n)
+    let left = edge_left(node)
+    let top = edge_top(node)
+    let y: f64 = 0.0
+    let margin = Margin {}
+    // While set, margins belong to this node's own top margin.
+    let leading = open_top(s, n)
+    let run: Vec<u64> = []
+    for c in s.children(n) {
+        let child = s.node(c)
+        if child.display == Display.None { continue }
+        if child.position == Position.Absolute {
+            if place {
+                let offset = if leading { 0.0 } else { margin.total() }
+                st.rects[c].x = left + child.margin_left.to_f64()
+                st.rects[c].y = top + y + offset + child.margin_top.to_f64()
+            }
+            continue
+        }
+        if is_inline(child) {
+            run.push(c)
+            continue
+        }
+        if has_line(s, run) {
+            if !leading { y = y + margin.total() }
+            y = y + layout_inline(mut st, s, fonts, n, run, inner_w, inner_h, y, place)
+            margin = Margin {}
+            leading = false
+        }
+        run.clear()
+        margin = margin.join(top_margin(s, c))
+        let at = if leading { y } else { y + margin.total() }
+        let w = or_else(width_of(child, inner_w), clamp_width(child, inner_w - margins_x(child)))
+        let h = layout_node(mut st, s, fonts, c, w, height_of(child, inner_h), place)
+        if place { put(mut st, s, c, left + child.margin_left.to_f64(), top + at) }
+        if is_empty_block(s, c) {
+            margin = margin.join(bottom_margin(s, c))
+        } else {
+            y = at + h
+            margin = bottom_margin(s, c)
+            leading = false
+        }
+    }
+    if has_line(s, run) {
+        if !leading { y = y + margin.total() }
+        return y + layout_inline(mut st, s, fonts, n, run, inner_w, inner_h, y, place)
+    }
+    if leading || open_bottom(s, n) { y } else { y + margin.total() }
+}
+
+/// Whether inline children produce a line box, i.e. aren't only whitespace.
+priv fn has_line(s: Scene, items: [u64]) -> bool {
+    for c in items { if in_flow(s.node(c), true) { return true } }
+    false
+}
+
+/// Lays out inline children of `n` from `y` in its content box; gives their height.
+priv fn layout_inline(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, items: [u64], inner_w: f64, inner_h: f64, y: f64, place: bool) -> f64 {
+    let node = s.node(n)
+    let run = InlineRun.new()
+    for c in items {
+        let child = s.node(c)
+        if child.kind == NodeKind.Text {
+            run.push_text(fonts, c, child.text, child.font_size, child.font_weight)
+            continue
+        }
+        let margins = margins_x(child)
+        let w = or_else(width_of(child, inner_w), fit_width(mut st, s, fonts, c, inner_w - margins))
+        // Always placed: the line needs the box's baseline.
+        layout_node(mut st, s, fonts, c, w, height_of(child, inner_h), true)
+        run.push_atomic(c, w + margins)
+    }
+    let strut = line_extent(fonts, node)
+    let line_y = y
+    for line in run.break_lines(fonts, inner_w) {
+        let parts = run.fragments(fonts, line)
+        let above = strut.above
+        let below = strut.below
+        for p in parts {
+            let e = if p.atomic { atomic_extent(st, s, p.owner) } else { line_extent(fonts, s.node(p.owner)) }
+            above = std.f64.max(above, e.above)
+            below = std.f64.max(below, e.below)
+        }
+        if place {
+            let x = edge_left(node)
+            let baseline = edge_top(node) + line_y + above
+            for p in parts {
+                if p.atomic {
+                    let child = s.node(p.owner)
+                    let e = atomic_extent(st, s, p.owner)
+                    let box_top = baseline - e.above + child.margin_top.to_f64()
+                    put(mut st, s, p.owner, x + p.x + child.margin_left.to_f64(), box_top)
+                }
+                st.inline[n].push(InlineItem {
+                    node: p.owner,
+                    atomic: p.atomic,
+                    x: x + p.x,
+                    y_baseline: baseline,
+                    text: run.text(p.start, p.end),
+                })
+            }
+        }
+        line_y = line_y + above + below
+    }
+    line_y - y
+}
+
+/// Space taken above and below the baseline.
+@derive(Copy) struct Extent { above: f64, below: f64 }
+
+priv fn line_extent(fonts: FontSet, n: SceneNode) -> Extent {
+    let size = n.font_size.to_f64()
+    let face = fonts.face(n.font_weight)
+    let height = line_height_px(face, size, n.line_height)
+    let above = line_ascent(face, size, height)
+    Extent { above, below: height - above }
+}
+
+priv fn atomic_extent(st: LayoutState, s: Scene, n: u64) -> Extent {
+    let node = s.node(n)
+    let h = st.rects[n].h
+    if last_baseline(st, s, n) is .Some(b) {
+        return Extent { above: b + node.margin_top.to_f64(), below: h - b + node.margin_bottom.to_f64() }
+    }
+    Extent { above: h + margins_y(node), below: 0.0 }
+}
+
+/// Lowest text baseline inside a placed node, from its border-box top.
+priv fn last_baseline(st: LayoutState, s: Scene, n: u64) -> Option<f64> {
+    let best = UNSET
+    for item in st.inline[n] {
+        if !item.atomic && !(best >= item.y_baseline) { best = item.y_baseline }
+    }
+    for c in s.children(n) {
+        if !in_flow(s.node(c), true) { continue }
+        if last_baseline(st, s, c) is .Some(b) {
+            let at = st.rects[c].y + b
+            if !(best >= at) { best = at }
+        }
+    }
+    if unset(best) { .None } else { .Some(best) }
+}
+
+// Flex.
+
+struct FlexItem {
+    node: u64,
+    grow: f64,
+    shrink: f64,
+    /// Padding and border along the main axis.
+    edges: f64,
+    base: f64,
+    min: f64,
+    max: f64,
+    /// Main size: hypothetical first, then flexed.
+    main: f64,
+    main_margins: f64,
+    cross: f64 = 0.0,
+    cross_margins: f64,
+    /// Column items only: height from content at width `cross`.
+    auto_height: f64 = UNSET,
+    /// The cross size is auto, so `align-items: stretch` applies.
+    stretches: bool = false,
+    frozen: bool = false,
+    /// How far min/max moved `main` in the last flexing round.
+    clamped: f64 = 0.0,
+}
+
+@derive(Copy) struct FlexLine { from: u64, to: u64, cross: f64 = 0.0 }
+
+priv fn flex_item(mut st: LayoutState, s: Scene, fonts: FontSet, p: SceneNode, c: u64, inner_w: f64, inner_h: f64) -> FlexItem {
+    let node = s.node(c)
+    let stretch = p.align_items == AlignItems.Stretch
+    let item = FlexItem {
+        node: c,
+        grow: node.flex_grow.to_f64(),
+        shrink: node.flex_shrink.to_f64(),
+        edges: 0.0,
+        base: 0.0,
+        min: 0.0,
+        max: std.f64.INFINITY,
+        main: 0.0,
+        main_margins: 0.0,
+        cross_margins: 0.0,
+    }
+    let content: f64 = 0.0
+    let content_min: f64 = 0.0
+    let specified = UNSET
+    let container = inner_w
+    if p.flex_direction == FlexDirection.Row {
+        let w = content_widths(mut st, s, fonts, c)
+        item.edges = edges_x(node)
+        content = w.max + item.edges
+        content_min = w.min + item.edges
+        specified = resolve(node, node.width, inner_w, item.edges)
+        item.max = max_width_of(node)
+        item.main_margins = margins_x(node)
+        item.cross_margins = margins_y(node)
+        item.stretches = stretch && unset(height_of(node, inner_h))
+    } else {
+        item.edges = edges_y(node)
+        item.main_margins = margins_y(node)
+        item.cross_margins = margins_x(node)
+        let width = width_of(node, inner_w)
+        item.stretches = stretch && unset(width)
+        let available = inner_w - item.cross_margins
+        item.cross = if !unset(width) {
+            width
+        } else if stretch && !p.flex_wrap {
+            clamp_width(node, available)
+        } else {
+            fit_width(mut st, s, fonts, c, available)
+        }
+        item.auto_height = layout_node(mut st, s, fonts, c, item.cross, UNSET, false)
+        content = item.auto_height
+        content_min = content
+        specified = height_of(node, inner_h)
+        container = inner_h
+    }
+    let basis = resolve(node, node.flex_basis, container, item.edges)
+    if unset(basis) && node.flex_basis == Dim.Auto { basis = specified }
+    item.base = or_else(basis, content)
+    // `min-width: auto`: never narrower than the content or the given size.
+    item.min = std.f64.max(std.f64.min(std.f64.min(content_min, or_else(specified, content_min)), item.max), item.edges)
+    item.main = std.f64.max(std.f64.min(item.base, item.max), item.min)
+    item
+}
+
+/// CSS "resolving flexible lengths" for one line; `space` is what its border boxes may fill.
+priv fn resolve_flex(mut items: [FlexItem], space: f64) {
+    let used: f64 = 0.0
+    for i in 0..items.len() { used = used + items[i].main }
+    let growing = used < space
+    for i in 0..items.len() {
+        let it = items[i]
+        let factor = if growing { it.grow } else { it.shrink }
+        items[i].frozen = factor == 0.0 || (if growing { it.base > it.main } else { it.base < it.main })
+    }
+    let initial = UNSET
+    while true {
+        let free = space
+        let factors: f64 = 0.0
+        let scaled: f64 = 0.0
+        let open = false
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.frozen {
+                free = free - it.main
+                continue
+            }
+            open = true
+            free = free - it.base
+            factors = factors + (if growing { it.grow } else { it.shrink })
+            scaled = scaled + it.shrink * (it.base - it.edges)
+        }
+        if !open { return }
+        if unset(initial) { initial = free }
+        // Factors below 1 in total hand out only that share of the space.
+        if factors < 1.0 && magnitude(initial * factors) < magnitude(free) { free = initial * factors }
+        let violation: f64 = 0.0
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.frozen { continue }
+            let share: f64 = 0.0
+            if growing && free > 0.0 { share = free * it.grow / factors }
+            if !growing && free < 0.0 && scaled > 0.0 { share = free * it.shrink * (it.base - it.edges) / scaled }
+            let size = it.base + share
+            let main = std.f64.max(std.f64.min(size, it.max), it.min)
+            violation = violation + (main - size)
+            items[i].main = main
+            items[i].clamped = main - size
+        }
+        // A NaN total, from non-finite input, freezes everything so the loop still ends.
+        for i in 0..items.len() {
+            let clamped = items[i].clamped
+            let keep_flexing = (violation > 0.0 && clamped <= 0.0) || (violation < 0.0 && clamped >= 0.0)
+            if !keep_flexing { items[i].frozen = true }
+        }
+    }
+}
+
+priv fn layout_flex(mut st: LayoutState, s: Scene, fonts: FontSet, n: u64, inner_w: f64, inner_h: f64, place: bool) -> f64 {
+    let p = s.node(n)
+    let row = p.flex_direction == FlexDirection.Row
+    let main_gap = (if row { p.col_gap } else { p.row_gap }).to_f64()
+    let cross_gap = (if row { p.row_gap } else { p.col_gap }).to_f64()
+    let inner_main = if row { inner_w } else { inner_h }
+    let inner_cross = if row { inner_h } else { inner_w }
+
+    let items: Vec<FlexItem> = []
+    let lines: Vec<FlexLine> = []
+    let line_from: u64 = 0
+    let used: f64 = 0.0
+    let widest: f64 = 0.0
+    for c in s.children(n) {
+        if !in_flow(s.node(c), true) { continue }
+        let item = flex_item(mut st, s, fonts, p, c, inner_w, inner_h)
+        let outer = item.main + item.main_margins
+        if items.len() == line_from {
+            used = outer
+        } else if p.flex_wrap && used + main_gap + outer > inner_main + FIT_SLACK {
+            lines.push(FlexLine { from: line_from, to: items.len() })
+            line_from = items.len()
+            used = outer
+        } else {
+            used = used + main_gap + outer
+        }
+        widest = std.f64.max(widest, used)
+        items.push(item)
+    }
+    if items.is_empty() { return 0.0 }
+    lines.push(FlexLine { from: line_from, to: items.len() })
+
+    let main_size = or_else(inner_main, widest)
+    let cross_total = cross_gap * (lines.len() - 1).to_f64()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let space = main_size - main_gap * (line.to - line.from - 1).to_f64()
+        for i in line.from..line.to { space = space - items[i].main_margins }
+        if !unset(inner_main) { resolve_flex(mut items.slice_mut(line.from, line.to), space) }
+        let cross: f64 = 0.0
+        for i in line.from..line.to {
+            let it = items[i]
+            if row {
+                let h = height_of(s.node(it.node), inner_h)
+                it.cross = if unset(h) { layout_node(mut st, s, fonts, it.node, it.main, UNSET, false) } else { h }
+                items[i].cross = it.cross
+            }
+            cross = std.f64.max(cross, it.cross + it.cross_margins)
+        }
+        if !p.flex_wrap && !unset(inner_cross) { cross = inner_cross }
+        lines[li].cross = cross
+        cross_total = cross_total + cross
+    }
+    if !place { return if row { cross_total } else { main_size } }
+
+    // `align-content: normal` shares spare cross space between the lines.
+    if p.flex_wrap && inner_cross > cross_total {
+        let extra = (inner_cross - cross_total) / lines.len().to_f64()
+        for li in 0..lines.len() { lines[li].cross = lines[li].cross + extra }
+    }
+
+    let cross_at = if row { edge_top(p) } else { edge_left(p) }
+    for line in lines {
+        let count = (line.to - line.from).to_f64()
+        let free = main_size - main_gap * (count - 1.0)
+        for i in line.from..line.to { free = free - items[i].main - items[i].main_margins }
+        let main_at = if row { edge_left(p) } else { edge_top(p) }
+        let between = main_gap
+        match p.justify_content {
+            JustifyContent.FlexStart => {},
+            JustifyContent.Center => { main_at = main_at + free * 0.5 },
+            JustifyContent.FlexEnd => { main_at = main_at + free },
+            JustifyContent.SpaceBetween => {
+                if free > 0.0 && count > 1.0 { between = between + free / (count - 1.0) }
+            },
+        }
+        for i in line.from..line.to {
+            let it = items[i]
+            let c = s.node(it.node)
+            let room = line.cross - it.cross_margins
+            if row {
+                let h = if it.stretches { std.f64.max(room, edges_y(c)) } else { height_of(c, inner_h) }
+                it.cross = layout_node(mut st, s, fonts, it.node, it.main, h, true)
+            } else {
+                if it.stretches { it.cross = clamp_width(c, room) }
+                // A height that comes only from content leaves percentage children auto.
+                let definite = !unset(inner_h) || c.height != Dim.Auto || it.main != it.auto_height
+                layout_node(mut st, s, fonts, it.node, it.cross, if definite { it.main } else { UNSET }, true)
+            }
+            let shift: f64 = match p.align_items {
+                AlignItems.Stretch | AlignItems.FlexStart => 0.0,
+                AlignItems.Center => (room - it.cross) * 0.5,
+                AlignItems.FlexEnd => room - it.cross,
+            }
+            if row {
+                put(mut st, s, it.node, main_at + c.margin_left.to_f64(), cross_at + shift + c.margin_top.to_f64())
+            } else {
+                put(mut st, s, it.node, cross_at + shift + c.margin_left.to_f64(), main_at + c.margin_top.to_f64())
+            }
+            main_at = main_at + it.main + it.main_margins + between
+        }
+        cross_at = cross_at + line.cross + cross_gap
+    }
+    if row { cross_total } else { main_size }
+}

@@ -1,0 +1,230 @@
+namespace scene_layout
+
+@derive(Copy, Eq) enum SegKind { Word, Space, Atomic }
+
+/// An unbreakable piece of inline content. Words and spaces point into
+/// `InlineRun.buf`; an atomic is an inline-block of width `width`.
+@derive(Copy)
+struct Seg {
+    kind: SegKind,
+    owner: u64,
+    start: u64 = 0,
+    end: u64 = 0,
+    /// Font units, including kerning inside the segment.
+    units: i64 = 0,
+    first: u32 = 0,
+    last: u32 = 0,
+    /// px per font unit.
+    scale: f64 = 0.0,
+    weight: u16 = 400,
+    width: f64 = 0.0,
+    /// A line may break just before this segment.
+    can_break: bool = false,
+}
+
+/// Consecutive inline content with whitespace already collapsed.
+struct InlineRun { buf: Vec<u8>, segs: Vec<Seg> }
+
+@derive(Copy) struct LineRange { from: u64, to: u64 }
+
+/// Same-owner text on one line, starting `x` px from the line's left edge.
+@derive(Copy) struct Fragment { owner: u64, start: u64, end: u64, x: f64, atomic: bool }
+
+const NO_OWNER: u64 = std.u64.MAX
+/// Chrome's layout unit: shrink-to-fit boxes must still hold their own text.
+const FIT_SLACK: f64 = 0.015625
+
+/// Pen position while walking segments. Text of one owner is summed in integer
+/// font units, so a line's width doesn't depend on where it was split.
+@derive(Copy)
+struct Pen { x: f64 = 0.0, units: i64 = 0, scale: f64 = 0.0, owner: u64 = NO_OWNER, last: u32 = 0 }
+
+fn Pen.end(p: Pen) -> f64 { p.x + p.units.to_f64() * p.scale }
+
+fn Pen.advance(p: Pen, fonts: FontSet, s: Seg) -> Pen {
+    if s.kind == SegKind.Atomic { return Pen { x: p.end() + s.width } }
+    if s.owner == p.owner {
+        let kern = fonts.face(s.weight).kern_chars(p.last, s.first)
+        return Pen { units: p.units + kern + s.units, last: s.last, ..p }
+    }
+    Pen { x: p.end(), units: s.units, scale: s.scale, owner: s.owner, last: s.last }
+}
+
+fn InlineRun.new() -> InlineRun { InlineRun { buf: [], segs: [] } }
+
+fn InlineRun.text(r: InlineRun, start: u64, end: u64) -> str {
+    std.text.from_utf8_lossy(r.buf.view_of()[start..end])
+}
+
+/// The collapsible CSS whitespace characters (not U+00A0).
+fn is_css_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13 && b != 11) }
+
+fn is_blank(s: str) -> bool {
+    let b: [u8] = s
+    for x in b { if !is_css_space(x) { return false } }
+    true
+}
+
+/// Whether a line may break between two non-space characters of one word.
+priv fn breaks_between(prev: u32, next: u32, prev_starts_word: bool) -> bool {
+    let next_is_digit = next >= 48 && next <= 57
+    if prev == 0x2014 || next == 0x2014 { return prev != next }
+    if prev == 0x2013 { return next != 0x2013 }
+    // A hyphen that opens a word ("-x"), or precedes a digit, stays attached.
+    let next_is_letter = (next >= 65 && next <= 90) || (next >= 97 && next <= 122) || next >= 0xC0
+    prev == 45 && !prev_starts_word && next_is_letter && !next_is_digit
+}
+
+fn InlineRun.push_atomic(mut r: InlineRun, owner: u64, width: f64) {
+    r.segs.push(Seg { kind: SegKind.Atomic, owner, width, can_break: true })
+}
+
+/// Appends text, collapsing whitespace across earlier text and dropping it at the start.
+fn InlineRun.push_text(mut r: InlineRun, fonts: FontSet, owner: u64, text: str, font_size: f32, weight: u16) {
+    let face = fonts.face(weight)
+    let scale = font_size.to_f64() / face.units_per_em.to_f64()
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        if is_css_space(b[at]) {
+            while at < b.len() && is_css_space(b[at]) { at = at + 1 }
+            let n = r.segs.len()
+            if n > 0 && r.segs[n - 1].kind != SegKind.Space {
+                let start = r.buf.len()
+                r.buf.push(32)
+                r.segs.push(Seg {
+                    kind: SegKind.Space,
+                    owner,
+                    start,
+                    end: start + 1,
+                    units: face.advance(face.glyph(32)),
+                    first: 32,
+                    last: 32,
+                    scale,
+                    weight,
+                })
+            }
+            continue
+        }
+        let n = r.segs.len()
+        let seg = Seg {
+            kind: SegKind.Word,
+            owner,
+            start: r.buf.len(),
+            scale,
+            weight,
+            can_break: n > 0 && r.segs[n - 1].kind != SegKind.Word,
+        }
+        let from = at
+        let chars: u64 = 0
+        while at < b.len() && !is_css_space(b[at]) {
+            let c: u32 = b[at].to_u32()
+            let next = at + 1
+            if c >= 128 {
+                let decoded = std.text.decode_char(text, at)
+                let cp: u32 = decoded.c
+                c = cp
+                next = at + decoded.len
+            }
+            if chars > 0 {
+                if breaks_between(seg.last, c, chars == 1) {
+                    seg.end = r.buf.len() + (at - from)
+                    r.segs.push(seg)
+                    seg = Seg { start: seg.end, units: 0, can_break: true, ..seg }
+                    seg.first = c
+                } else {
+                    seg.units = seg.units + face.kern_chars(seg.last, c)
+                }
+            } else {
+                seg.first = c
+            }
+            seg.units = seg.units + face.advance(face.glyph(c))
+            seg.last = c
+            chars = chars + 1
+            at = next
+        }
+        r.buf.push_bytes(b[from..at])
+        seg.end = r.buf.len()
+        r.segs.push(seg)
+    }
+}
+
+/// End of the unbreakable chunk whose first non-space segment is `from`.
+priv fn InlineRun.chunk_end(r: InlineRun, from: u64) -> u64 {
+    let k = from + 1
+    while k < r.segs.len() && r.segs[k].kind != SegKind.Space && !r.segs[k].can_break { k = k + 1 }
+    k
+}
+
+priv fn InlineRun.walk(r: InlineRun, fonts: FontSet, start: Pen, from: u64, to: u64) -> Pen {
+    let p = start
+    for i in from..to { p = p.advance(fonts, r.segs[i]) }
+    p
+}
+
+/// Greedy line breaking. Spaces at a break hang and are left out of both lines.
+fn InlineRun.break_lines(r: InlineRun, fonts: FontSet, max_width: f64) -> Vec<LineRange> {
+    let out: Vec<LineRange> = []
+    let n = r.segs.len()
+    let pen = Pen {}
+    let line_from: u64 = 0
+    let line_to: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let body = if r.segs[i].kind == SegKind.Space { i + 1 } else { i }
+        if body >= n { break }
+        let end = r.chunk_end(body)
+        let next = r.walk(fonts, pen, i, end)
+        if line_to > line_from && next.end() > max_width + FIT_SLACK {
+            out.push(LineRange { from: line_from, to: line_to })
+            line_from = body
+            next = r.walk(fonts, Pen {}, body, end)
+        }
+        pen = next
+        line_to = end
+        i = end
+    }
+    if line_to > line_from { out.push(LineRange { from: line_from, to: line_to }) }
+    out
+}
+
+/// Width with no line breaks.
+fn InlineRun.max_content(r: InlineRun, fonts: FontSet) -> f64 {
+    let n = r.segs.len()
+    if n > 0 && r.segs[n - 1].kind == SegKind.Space { n = n - 1 }
+    r.walk(fonts, Pen {}, 0, n).end()
+}
+
+/// Width of the widest unbreakable chunk.
+fn InlineRun.min_content(r: InlineRun, fonts: FontSet) -> f64 {
+    let widest: f64 = 0.0
+    let i: u64 = 0
+    while i < r.segs.len() {
+        if r.segs[i].kind == SegKind.Space {
+            i = i + 1
+            continue
+        }
+        let end = r.chunk_end(i)
+        widest = std.f64.max(widest, r.walk(fonts, Pen {}, i, end).end())
+        i = end
+    }
+    widest
+}
+
+/// Splits one line into positioned same-owner text fragments and atomics.
+fn InlineRun.fragments(r: InlineRun, fonts: FontSet, line: LineRange) -> Vec<Fragment> {
+    let out: Vec<Fragment> = []
+    let pen = Pen {}
+    for i in line.from..line.to {
+        let s = r.segs[i]
+        let atomic = s.kind == SegKind.Atomic
+        if !atomic && s.owner == pen.owner {
+            let last = out.len() - 1
+            out[last].end = s.end
+        } else {
+            out.push(Fragment { owner: s.owner, start: s.start, end: s.end, x: pen.end(), atomic })
+        }
+        pen = pen.advance(fonts, s)
+    }
+    out
+}

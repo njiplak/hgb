@@ -1,0 +1,199 @@
+namespace hgb
+
+/// QuickJS running a Remotion bundle (csrc/qjs_bridge.h). Distinct handles are thread-safe.
+shareable extern service Qjs {
+    fn create() -> u64 = "qjs_new"
+    fn free(handle: u64) -> () = "qjs_free"
+    fn load_bundle(handle: u64, code: [u8]) -> i32 = "qjs_load_bundle"
+    fn list_compositions(handle: u64, props_json: [u8], mut out: [u8]) -> i64 = "qjs_list_compositions"
+    fn render_frame(handle: u64, comp_id: [u8], props_json: [u8], frame: i32, mut out: [u8]) -> i64 = "qjs_render_frame"
+    fn last_error(handle: u64, mut out: [u8]) -> i64 = "qjs_last_error"
+}
+
+/// QuickJS running a Motion Canvas bundle (csrc/mc_bridge.h). Distinct handles are thread-safe.
+shareable extern service Mc {
+    fn create() -> u64 = "mc_new"
+    fn free(handle: u64) -> () = "mc_free"
+    fn register_font(handle: u64, family: u8, weight: u16, italic: u8, ttf: [u8]) -> i32 = "mc_register_font"
+    fn load_bundle(handle: u64, code: [u8]) -> i32 = "mc_load_bundle"
+    fn list_compositions(handle: u64, mut out: [u8]) -> i64 = "mc_list_compositions"
+    fn describe(handle: u64, mut out: [u8]) -> i64 = "mc_describe"
+    fn render_frame(handle: u64, comp_id: [u8], frame: i32, mut out: [u8]) -> i64 = "mc_render_frame"
+    fn last_error(handle: u64, mut out: [u8]) -> i64 = "mc_last_error"
+}
+
+/// VideoToolbox H.264 encoder, AudioToolbox AAC encoder and MP4 muxer (csrc/video_enc.h).
+extern service VideoEnc {
+    fn open(path: [u8], width: u32, height: u32, fps: u32, bitrate_bps: u32) -> u64 = "venc_open"
+    fn write_rgba(handle: u64, rgba: [u8]) -> i32 = "venc_write_rgba"
+    fn repeat_last(handle: u64, count: u32) -> i32 = "venc_repeat_last"
+    fn attach_audio(handle: u64, path: [u8], offset_sec: f64) -> i32 = "venc_attach_audio"
+    fn set_vfr_holds(handle: u64, enable: i32) -> i32 = "venc_set_vfr_holds"
+    fn close(handle: u64) -> i32 = "venc_close"
+    fn last_error(handle: u64, mut out: [u8]) -> i64 = "venc_last_error"
+}
+
+/// Anything that stops a command, as a message for the user.
+pub struct AppError { pub text: str }
+
+/// What a bundle was written for: Remotion scenes are `SIR1`, Motion Canvas ones `DLR1`.
+@derive(Copy, Eq, Show)
+pub enum Engine { Remotion, MotionCanvas }
+
+/// One composition as the bundle describes it. A duration of 0 is one not known yet.
+@derive(std.Json, Eq, Show)
+pub struct Composition {
+    id: str, width: u32, height: u32, fps: u32, durationInFrames: u32,
+    /// Path of the sound track; empty without one.
+    audio: str = "",
+    /// Seconds by which the sound starts after the first frame.
+    audioOffset: f64 = 0.0,
+}
+
+/// One QuickJS runtime with a bundle loaded; `close` frees it. Not `linear`, so that it can be lent
+/// to the JS thread. Only one thread may use it at a time.
+pub struct JsEngine { priv handle: u64, engine: Engine }
+
+priv const ERROR_BYTES: u64 = 4096
+
+priv fn message(buf: [u8], n: i64, what: str) -> str {
+    if n <= 0 { return what.clone() }
+    let text = std.text.from_utf8_lossy(buf[0..std.num.min(n.to_u64(), buf.len())])
+    "$what: $text"
+}
+
+/// Loads a bundle. Motion Canvas lays out text while it runs, so its fonts go in first; Remotion's
+/// text is laid out by `scene_layout`.
+pub fn JsEngine.open(code: [u8], engine: Engine, faces: [FaceFile]) -> JsEngine needs { Qjs, Mc } fails { AppError } {
+    let handle = match engine { .Remotion => Qjs.create(), .MotionCanvas => Mc.create() }
+    if handle == 0 { fail AppError { text: "cannot start QuickJS" } }
+    let js = JsEngine { handle, engine }
+    let failed: Option<str> = .None
+    if engine == .MotionCanvas {
+        for f in faces {
+            for w in f.weights {
+                if failed.is_none() && Mc.register_font(handle, f.family, w, if f.italic { 1u8 } else { 0u8 }, f.bytes) != 0 {
+                    failed = .Some(js.error("cannot use ${f.path}"))
+                }
+            }
+        }
+    }
+    if failed.is_none() {
+        let status = match engine { .Remotion => Qjs.load_bundle(handle, code), .MotionCanvas => Mc.load_bundle(handle, code) }
+        if status != 0 { failed = .Some(js.error("loading the bundle failed")) }
+    }
+    if failed is .Some(text) {
+        JsEngine.close(move js)
+        fail AppError { text: text.clone() }
+    }
+    js
+}
+
+pub fn JsEngine.close(move js: JsEngine) needs { Qjs, Mc } {
+    let JsEngine { handle, engine } = move js
+    match engine { .Remotion => Qjs.free(handle), .MotionCanvas => Mc.free(handle) }
+}
+
+priv fn JsEngine.error(js: JsEngine, what: str) -> str needs { Qjs, Mc } {
+    let buf = Vec.filled<u8>(ERROR_BYTES, 0)
+    let n = match js.engine { .Remotion => Qjs.last_error(js.handle, mut buf), .MotionCanvas => Mc.last_error(js.handle, mut buf) }
+    message(buf, n, what)
+}
+
+priv fn JsEngine.list_into(js: JsEngine, props: str, play: bool, mut buf: Vec<u8>) -> i64 needs { Qjs, Mc } {
+    match js.engine {
+        .Remotion => Qjs.list_compositions(js.handle, props, mut buf),
+        .MotionCanvas => if play { Mc.list_compositions(js.handle, mut buf) } else { Mc.describe(js.handle, mut buf) },
+    }
+}
+
+/// Metadata of every composition, after `calculateMetadata`. Empty `props` means `defaultProps`.
+/// Motion Canvas has to play every scene to know their lengths; without `play`, they may be 0.
+pub fn JsEngine.compositions(js: JsEngine, props: str, play: bool) -> Vec<Composition> needs { Qjs, Mc } fails { AppError } {
+    let buf = Vec.filled<u8>(16384, 0)
+    let n = js.list_into(props, play, mut buf)
+    if n < -1 {
+        buf = Vec.filled<u8>((-n).to_u64(), 0)
+        n = js.list_into(props, play, mut buf)
+    }
+    if n < 0 { fail AppError { text: js.error("listing compositions failed") } }
+    let text = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    try { std.json.decode<Vec<Composition>>(text)? } catch {
+        _ => fail AppError { text: "unsupported composition metadata (sizes, fps and durations must be whole numbers): $text" }
+    }
+}
+
+pub fn JsEngine.composition(js: JsEngine, id: str, props: str, play: bool) -> Composition needs { Qjs, Mc } fails { AppError } {
+    let names: Vec<str> = []
+    for c in js.compositions(props, play)? {
+        if c.id == id { return c.clone() }
+        names.push(c.id.clone())
+    }
+    fail AppError { text: "no composition \"$id\"; the bundle has: ${std.text.join(names, ", ")}" }
+}
+
+priv fn JsEngine.render_into(js: JsEngine, id: str, props: str, frame: u32, mut buf: Vec<u8>) -> i64 needs { Qjs, Mc } {
+    match js.engine {
+        .Remotion => Qjs.render_frame(js.handle, id, props, frame.to_i32(), mut buf),
+        .MotionCanvas => Mc.render_frame(js.handle, id, frame.to_i32(), mut buf),
+    }
+}
+
+/// Renders `frame` as `SIR1` or `DLR1` into `buf`, growing it when needed; returns the length used.
+pub fn JsEngine.render_frame(js: JsEngine, id: str, props: str, frame: u32, mut buf: Vec<u8>) -> u64 needs { Qjs, Mc } fails { AppError } {
+    let n = js.render_into(id, props, frame, mut buf)
+    if n < -1 {
+        buf = Vec.filled<u8>((-n).to_u64() * 2, 0)
+        n = js.render_into(id, props, frame, mut buf)
+    }
+    if n < 0 { fail AppError { text: js.error("rendering frame $frame of $id failed") } }
+    n.to_u64()
+}
+
+/// Highest accepted bitrate: extreme values can panic macOS inside the hardware encoder.
+pub const MAX_BITRATE_BPS: u32 = 100000000
+
+/// An MP4 being written. `finish` must run for the file to be playable.
+pub linear struct Mp4Writer { priv handle: u64 }
+
+/// `bitrate_bps == 0` picks the encoder's default.
+pub fn Mp4Writer.open(path: str, comp: Composition, bitrate_bps: u32) -> Mp4Writer needs { VideoEnc } fails { AppError } {
+    if bitrate_bps > MAX_BITRATE_BPS { fail AppError { text: "bitrate must be at most $MAX_BITRATE_BPS bps" } }
+    let handle = VideoEnc.open(path, comp.width, comp.height, comp.fps, bitrate_bps)
+    if handle == 0 { fail AppError { text: enc_error(0, "cannot encode to $path") } }
+    Mp4Writer { handle }
+}
+
+priv fn enc_error(handle: u64, what: str) -> str needs { VideoEnc } {
+    let buf = Vec.filled<u8>(ERROR_BYTES, 0)
+    let n = VideoEnc.last_error(handle, mut buf)
+    message(buf, n, what)
+}
+
+/// Adds a sound track, cut or padded to the length of the video. It starts `delay_sec` after it.
+pub fn Mp4Writer.attach_audio(w: Mp4Writer, path: str, delay_sec: f64) needs { VideoEnc } fails { AppError } {
+    if VideoEnc.attach_audio(w.handle, path, 0.0 - delay_sec) != 0 { fail AppError { text: enc_error(w.handle, "cannot use the audio $path") } }
+}
+
+/// Makes held frames longer samples instead of encoding them again.
+pub fn Mp4Writer.set_vfr_holds(w: Mp4Writer, on: bool) needs { VideoEnc } fails { AppError } {
+    if VideoEnc.set_vfr_holds(w.handle, if on { 1 } else { 0 }) != 0 { fail AppError { text: enc_error(w.handle, "cannot change the frame rate mode") } }
+}
+
+/// Writes one frame, then shows it for `held` more frames.
+pub fn Mp4Writer.write(w: Mp4Writer, rgba: [u8], held: u32) needs { VideoEnc } fails { AppError } {
+    if VideoEnc.write_rgba(w.handle, rgba) != 0 || VideoEnc.repeat_last(w.handle, held) != 0 {
+        fail AppError { text: enc_error(w.handle, "encoding failed") }
+    }
+}
+
+pub fn Mp4Writer.finish(move w: Mp4Writer) needs { VideoEnc } fails { AppError } {
+    let Mp4Writer { handle } = move w
+    if VideoEnc.close(handle) != 0 { fail AppError { text: enc_error(0, "finishing the video failed") } }
+}
+
+/// Closes without reporting; the file may be incomplete.
+pub fn Mp4Writer.abandon(move w: Mp4Writer) needs { VideoEnc } {
+    let Mp4Writer { handle } = move w
+    let _ = VideoEnc.close(handle)
+}

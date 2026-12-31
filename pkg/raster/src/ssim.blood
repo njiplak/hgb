@@ -1,0 +1,129 @@
+namespace raster
+
+/// How far apart two frames are. `ssim` is the mean over 8x8 luma windows, 1.0 when identical.
+@derive(Copy, Show)
+pub struct DiffStats {
+    pub ssim: f64,
+    /// Mean absolute error per channel, in 0..=255 levels.
+    pub mae_r: f64,
+    pub mae_g: f64,
+    pub mae_b: f64,
+    pub mae_a: f64,
+    /// Largest difference of any channel of any pixel.
+    pub max_diff: u32,
+}
+
+/// Encodes as an RGBA PNG. Straight alpha is restored for pixels that aren't opaque.
+pub fn encode_png(canvas: Canvas) -> Vec<u8> fails { image.Error } {
+    let px = canvas.pixels.clone()
+    let i = 0u64
+    while i < px.len() {
+        let a = px[i + 3u64].to_u32()
+        if a != 0u32 && a != 255u32 {
+            for k in 0u64..3u64 {
+                px[i + k] = std.num.min(255u32, (px[i + k].to_u32() * 255u32 + a / 2u32) / a).to_u8()
+            }
+        }
+        i = i + 4u64
+    }
+    image.png_encode(image.Image { w: canvas.width, h: canvas.height, pixels: move px })?
+}
+
+pub fn decode_png(bytes: [u8]) -> Canvas fails { image.Error } {
+    let img = image.decode(bytes, image.Caps {})?
+    let width = img.w
+    let height = img.h
+    let px = img.pixels
+    let i = 0u64
+    while i < px.len() {
+        let a = px[i + 3u64].to_u32()
+        if a != 255u32 {
+            for k in 0u64..3u64 { px[i + k] = ((px[i + k].to_u32() * a + 127u32) / 255u32).to_u8() }
+        }
+        i = i + 4u64
+    }
+    Canvas { width, height, pixels: move px }
+}
+
+/// Compares two canvases of the same size (traps otherwise). Windows step by 4 pixels; a canvas
+/// smaller than 8 pixels on a side is one window.
+pub fn compute_ssim(a: Canvas, b: Canvas) -> DiffStats requires a.width == b.width && a.height == b.height {
+    let w = a.width.to_u64()
+    let h = a.height.to_u64()
+    let n = w * h
+    if n == 0u64 { return DiffStats { ssim: 1.0, mae_r: 0.0, mae_g: 0.0, mae_b: 0.0, mae_a: 0.0, max_diff: 0u32 } }
+    let la = Vec.with_capacity<f32>(n)
+    let lb = Vec.with_capacity<f32>(n)
+    let pa: [u8] = a.pixels
+    let pb: [u8] = b.pixels
+    let sums = [0u64, 0u64, 0u64, 0u64]
+    let worst = 0u32
+    for i in 0u64..n {
+        let at = i * 4u64
+        for k in 0u64..4u64 {
+            let x = pa[at + k].to_u32()
+            let y = pb[at + k].to_u32()
+            let d = if x > y { x - y } else { y - x }
+            sums[k] = sums[k] + d.to_u64()
+            if d > worst { worst = d }
+        }
+        la.push(luma(pa, at))
+        lb.push(luma(pb, at))
+    }
+    let ww = std.num.min(8u64, w)
+    let wh = std.num.min(8u64, h)
+    let total = 0.0f64
+    let windows = 0u64
+    let y = 0u64
+    while y + wh <= h {
+        let x = 0u64
+        while x + ww <= w {
+            total = total + window_ssim(la, lb, y * w + x, w, ww, wh)
+            windows = windows + 1u64
+            x = x + 4u64
+        }
+        y = y + 4u64
+    }
+    let nf = n.to_f64()
+    DiffStats {
+        ssim: total / windows.to_f64(),
+        mae_r: sums[0].to_f64() / nf,
+        mae_g: sums[1].to_f64() / nf,
+        mae_b: sums[2].to_f64() / nf,
+        mae_a: sums[3].to_f64() / nf,
+        max_diff: worst,
+    }
+}
+
+@inline
+priv fn luma(p: [u8], at: u64) -> f32 {
+    p[at].to_f32() * 0.299 + p[at + 1u64].to_f32() * 0.587 + p[at + 2u64].to_f32() * 0.114
+}
+
+priv fn window_ssim(a: [f32], b: [f32], at: u64, stride: u64, ww: u64, wh: u64) -> f64 {
+    let sa = 0.0f64
+    let sb = 0.0f64
+    let saa = 0.0f64
+    let sbb = 0.0f64
+    let sab = 0.0f64
+    for j in 0u64..wh {
+        for i in 0u64..ww {
+            let p = a[at + j * stride + i].to_f64()
+            let q = b[at + j * stride + i].to_f64()
+            sa = sa + p
+            sb = sb + q
+            saa = saa + p * p
+            sbb = sbb + q * q
+            sab = sab + p * q
+        }
+    }
+    let n = (ww * wh).to_f64()
+    let ma = sa / n
+    let mb = sb / n
+    let va = saa / n - ma * ma
+    let vb = sbb / n - mb * mb
+    let cov = sab / n - ma * mb
+    let c1 = 6.5025f64
+    let c2 = 58.5225f64
+    ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2))
+}

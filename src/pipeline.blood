@@ -1,0 +1,181 @@
+namespace hgb
+
+// JS thread -> `jobs` -> workers (layout or decoding, paint) -> `painted` -> encoder thread -> `free` -> JS thread.
+//
+// The JS thread takes a canvas before it queues a job, so canvases go to frames in order: the
+// frame the encoder waits for always owns one, and a fixed handful bounds memory for any length.
+
+/// One distinct picture, shown for `1 + held` frames.
+priv struct Job { seq: u64, held: u32, scene: Vec<u8>, canvas: raster.Canvas }
+
+priv enum Painted {
+    Frame { seq: u64, held: u32, canvas: raster.Canvas },
+    /// All pictures were queued; there are `count`.
+    End { count: u64 },
+    Failed { text: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderStats { pub frames: u64, pub unique: u64 }
+
+pub struct RenderOptions {
+    bitrate_bps: u32 = 0,
+    workers: u64 = DEFAULT_WORKERS,
+    /// Held frames become longer samples instead of being encoded again.
+    vfr_holds: bool = false,
+    /// Path of the sound track; empty for none.
+    audio: str = "",
+}
+
+/// The hardware encoder is the bottleneck, so two painters keep it fed; more only cost memory.
+pub const DEFAULT_WORKERS: u64 = 2
+
+/// Canvases beyond one per worker: one being encoded and two ready to be.
+priv const SPARE_CANVASES: u64 = 3
+
+/// Renders a whole composition to an MP4. The length of a Motion Canvas one may still be unknown.
+pub fn render_video(
+    js: JsEngine, comp: Composition, props: str, fonts: Fonts, path: str, opts: RenderOptions,
+) -> RenderStats needs { Qjs, Mc, VideoEnc, std.tasks.Tasks } fails { AppError } {
+    if comp.durationInFrames == 0 && js.engine == .Remotion { fail AppError { text: "${comp.id} has no frames" } }
+    let writer = Mp4Writer.open(path, comp, opts.bitrate_bps)?
+    try {
+        writer.set_vfr_holds(opts.vfr_holds)?
+        if !opts.audio.is_empty() { writer.attach_audio(opts.audio, comp.audioOffset)? }
+    } catch { e => { writer.abandon(); fail e } }
+    let canvases = opts.workers + SPARE_CANVASES
+    let free = std.sync.Channel.new<raster.Canvas>(canvases)
+    let jobs = std.sync.Channel.new<Job>(canvases)
+    let painted = std.sync.Channel.new<Painted>(0)
+    for _ in 0..canvases { let _ = free.send(raster.Canvas.new(comp.width, comp.height)) }
+
+    let result = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { produce(js, comp, props, free, jobs, painted) })
+        for _ in 0..opts.workers { tasks.push_linear(fork { paint_jobs(js.engine, fonts, jobs, painted) }) }
+        let r = try encode(writer, free, painted)
+        // After an error, this is what stops the other threads.
+        free.close()
+        jobs.close()
+        painted.close()
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        r
+    }
+    std.sync.Channel.release(move free)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move painted)
+    match move result {
+        .Ok(stats) => {
+            writer.finish()?
+            stats
+        },
+        .Err(e) => {
+            writer.abandon()
+            fail e
+        },
+    }
+}
+
+/// Runs the JS for every frame and queues one job per run of identical scenes.
+priv fn produce(
+    js: JsEngine, comp: Composition, props: str,
+    free: std.sync.Channel<raster.Canvas>, jobs: std.sync.Channel<Job>, painted: std.sync.Channel<Painted>,
+) needs { Qjs, Mc } {
+    let end = try { Painted.End { count: queue_frames(js, comp, props, free, jobs)? } } catch {
+        AppError { text } => Painted.Failed { text }
+    }
+    jobs.close()
+    let _ = painted.send(move end)
+}
+
+priv fn queue_frames(
+    js: JsEngine, comp: Composition, props: str, free: std.sync.Channel<raster.Canvas>, jobs: std.sync.Channel<Job>,
+) -> u64 needs { Qjs, Mc } fails { AppError } {
+    let buf = Vec.filled<u8>(65536, 0)
+    let len = js.render_frame(comp.id, props, 0, mut buf)?
+    let current = buf[0..len].to_vec()
+    let hash = scene_hash(js.engine, current)
+    let held = 0u32
+    let seq = 0u64
+    let end = comp.durationInFrames
+    let frame = 0u32
+    while true {
+        frame = frame + 1
+        if frame == end { break }
+        let n = try { js.render_frame(comp.id, props, frame, mut buf)? } catch {
+            e => {
+                // Reaching the end is what tells how long it is.
+                if end == 0 && js.composition(comp.id, props, false)?.durationInFrames == frame { break }
+                fail e
+            }
+        }
+        let h = scene_hash(js.engine, buf[0..n])
+        if h == hash && buf[0..n] == current.view_of() {
+            held = held + 1
+            continue
+        }
+        let scene = std.mem.replace(mut current, buf[0..n].to_vec())
+        if !queue(free, jobs, seq, held, move scene) { return seq }
+        hash = h
+        held = 0
+        seq = seq + 1
+    }
+    let _ = queue(free, jobs, seq, held, move current)
+    seq + 1
+}
+
+/// Waits for a canvas and queues a job; false once the encoder gave up.
+priv fn queue(
+    free: std.sync.Channel<raster.Canvas>, jobs: std.sync.Channel<Job>, seq: u64, held: u32, move scene: Vec<u8>,
+) -> bool {
+    let canvas = try { free.recv()? } catch { std.sync.ChannelClosed { .. } => return false }
+    jobs.send(Job { seq, held, scene: move scene, canvas: move canvas }).is_ok()
+}
+
+/// Paints jobs until there are none left.
+priv fn paint_jobs(
+    engine: Engine, fonts: Fonts, jobs: std.sync.Channel<Job>, painted: std.sync.Channel<Painted>,
+) {
+    try {
+        let p = Painter.new(engine, fonts)?
+        while true {
+            // A closed queue means that there is nothing left to paint.
+            let Job { seq, held, scene, canvas } = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            p.paint(scene, mut canvas)?
+            if painted.send(.Frame { seq, held, canvas: move canvas }).is_err() { return }
+        }
+    } catch {
+        AppError { text } => { let _ = painted.send(.Failed { text }) },
+    }
+}
+
+/// Encodes pictures in order, whatever order the workers finish them in.
+priv fn encode(
+    writer: Mp4Writer, free: std.sync.Channel<raster.Canvas>, painted: std.sync.Channel<Painted>,
+) -> RenderStats needs { VideoEnc } fails { AppError } {
+    let early: Vec<Painted> = []
+    let next = 0u64
+    let frames = 0u64
+    let count = std.u64.MAX
+    while next < count {
+        let ready = early.find_index { p => p is .Frame { seq, .. } && seq == next }
+        let msg = try { if ready is .Some(i) { early.swap_remove(i)? } else { painted.recv()? } } catch {
+            _ => fail AppError { text: "the render stopped early" }
+        }
+        match move msg {
+            .Frame { seq, held, canvas } => {
+                if seq != next {
+                    early.push(.Frame { seq, held, canvas: move canvas })
+                    continue
+                }
+                writer.write(canvas.pixels, held)?
+                let _ = free.send(move canvas)
+                next = next + 1
+                frames = frames + 1 + held.to_u64()
+            },
+            .End { count: n } => { count = n },
+            .Failed { text } => fail AppError { text },
+        }
+    }
+    RenderStats { frames, unique: next }
+}

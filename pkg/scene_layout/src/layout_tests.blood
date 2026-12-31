@@ -1,0 +1,262 @@
+namespace scene_layout
+
+priv fn px(v: f32) -> Dim { Dim.Px { v } }
+priv fn pct(v: f32) -> Dim { Dim.Percent { v } }
+priv fn flex1(move n: SceneNode) -> SceneNode {
+    n.flex_grow = 1.0
+    n.flex_basis = Dim.Percent { v: 0.0 }
+    n
+}
+
+/// The `SlideView` shell; gives the box that holds the slide's body.
+priv fn slide(mut d: SceneDoc, kicker: str, title: str, caption: str) -> i32 {
+    let root = d.add(0, fill())
+    let view = d.add(root, fill())
+    let main = d.add(view, flex1(SceneNode {
+        display: Display.Flex, flex_direction: FlexDirection.Column, justify_content: JustifyContent.Center,
+        row_gap: 48.0, col_gap: 48.0, pad_top: 60.0, pad_bottom: 60.0, pad_left: 140.0, pad_right: 140.0,
+        bg_color: MARK,
+    }))
+    let head = d.add(main, SceneNode {})
+    d.label(head, SceneNode { font_size: 34.0, font_weight: 600 }, kicker)
+    d.label(head, SceneNode { font_size: 88.0, font_weight: 800, line_height: 1.15, margin_top: 12.0 }, title)
+    let body = d.add(main, SceneNode {})
+    let bar = d.add(view, SceneNode {
+        height: px(170.0), display: Display.Flex, align_items: AlignItems.Center,
+        justify_content: JustifyContent.Center, bg_color: 0x141A2EFF,
+    })
+    let words = d.add(bar, SceneNode {
+        display: Display.Flex, flex_wrap: true, justify_content: JustifyContent.Center, col_gap: 16.0,
+        font_size: 48.0, font_weight: 600,
+    })
+    for word in caption.split(" ") { d.label(words, SceneNode { display: Display.InlineBlock }, word) }
+    let track = d.add(view, SceneNode { height: px(10.0), bg_color: 0x2B3454FF })
+    d.add(track, SceneNode { height: pct(100.0), width: pct(33.333333), bg_color: MARK })
+    body
+}
+
+priv fn hello() -> SceneDoc {
+    let d = canvas(1920, 1080)
+    let root = d.add(0, fill())
+    let title = d.add(root, SceneNode { position: Position.Absolute, left: 160.0, top: 170.0 })
+    d.label(title, SceneNode { font_size: 148.0, font_weight: 800, line_height: 1.1 }, "Hello, Motion")
+    d.label(title, SceneNode { font_size: 44.0, margin_top: 16.0 }, "Every pixel is a function of the frame number.")
+    let names = ["Interpolate", "Spring", "Sequence"]
+    let bodies = ["Map frames to values", "Physics-based easing", "Shift time per layer"]
+    for i in 0u64..3 {
+        let slot = d.add(root, SceneNode { position: Position.Absolute, left: 160.0 + i.to_f32() * 550.0, top: 530.0 })
+        let card = d.add(slot, SceneNode {
+            width: px(500.0), height: px(340.0), box_sizing: BoxSizing.BorderBox,
+            pad_top: 44.0, pad_right: 44.0, pad_bottom: 44.0, pad_left: 44.0,
+            border_width: 2.0, border_color: 0x34407AFF, border_radius: 36.0, bg_color: MARK,
+        })
+        d.add(card, SceneNode { width: px(88.0), height: px(88.0), border_radius: 24.0, bg_color: MARK })
+        d.label(card, SceneNode { font_size: 52.0, font_weight: 600, margin_top: 40.0 }, names[i])
+        d.label(card, SceneNode { font_size: 32.0, margin_top: 10.0 }, bodies[i])
+    }
+    d
+}
+
+test "absolute positioning: HelloMotion matches Chrome" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        assert matches(layout_sir(encode_sir(hello()), fonts)?, fonts, chrome_hello(), 0.05)
+    }
+}
+
+test "wrapped paragraph and centred captions match Chrome" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let d = canvas(1920, 1080)
+        let body = slide(mut d, "Layout", "Long text has to wrap the same way every time", "Words appear one at a time and then hold still")
+        d.label(body, SceneNode { font_size: 42.0, line_height: 1.5, max_width: 1360.0 }, "This paragraph is wide enough to break across several lines. Line breaks depend on glyph advances, kerning and the width of the container, so a single wrong measurement moves every word that follows it.")
+        assert matches(layout_sir(encode_sir(d), fonts)?, fonts, chrome_s1(), 0.05)
+    }
+}
+
+test "three stretched columns match Chrome" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let d = canvas(1920, 1080)
+        let body = slide(mut d, "Flexbox", "Three columns share the row", "Equal widths, equal heights, different amounts of text")
+        let row = d.add(body, SceneNode { display: Display.Flex, row_gap: 40.0, col_gap: 40.0 })
+        let heads = ["Grow", "Stretch", "Gap"]
+        let bodies = [
+            "Each column takes an equal part of the free space.",
+            "Cards match the height of the tallest one, even when their own text is much shorter than the text beside them.",
+            "Spacing comes from the container.",
+        ]
+        for i in 0u64..3 {
+            let card = d.add(row, flex1(SceneNode {
+                pad_top: 40.0, pad_right: 40.0, pad_bottom: 40.0, pad_left: 40.0,
+                border_width: 2.0, border_color: 0xD9DEEAFF, border_radius: 28.0, bg_color: MARK,
+            }))
+            d.label(card, SceneNode { font_size: 44.0, font_weight: 600 }, heads[i])
+            d.label(card, SceneNode { font_size: 32.0, line_height: 1.5, margin_top: 16.0 }, bodies[i])
+        }
+        assert matches(layout_sir(encode_sir(d), fonts)?, fonts, chrome_s2(), 0.05)
+    }
+}
+
+test "wrapped tag pills match Chrome" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let d = canvas(1920, 1080)
+        let body = slide(mut d, "Repetition", "Most frames in a slideshow never change", "A renderer can skip work when nothing has moved")
+        let row = d.add(body, SceneNode { display: Display.Flex, row_gap: 80.0, col_gap: 80.0, align_items: AlignItems.Center })
+        d.label(row, flex1(SceneNode { font_size: 42.0, line_height: 1.5 }), "Once the entrance and the caption are finished, the picture stays identical until the next slide.")
+        let tags = d.add(row, flex1(SceneNode { display: Display.Flex, flex_wrap: true, row_gap: 20.0, col_gap: 20.0 }))
+        for tag in ["wrapped tags", "rounded corners", "static holds", "word captions", "progress bar", "bundled fonts"] {
+            d.label(tags, SceneNode {
+                pad_top: 16.0, pad_right: 32.0, pad_bottom: 16.0, pad_left: 32.0,
+                border_radius: 40.0, font_size: 34.0, font_weight: 600, bg_color: MARK,
+            }, tag)
+        }
+        let list = layout_sir(encode_sir(d), fonts)?
+        assert matches(list, fonts, chrome_s3(), 0.05)
+        // Radius 40 is capped at half the 72.8 px pill height.
+        let capped: u64 = 0
+        for cmd in list.cmds {
+            if cmd is DrawCmd.FillRect { radius, h, .. } {
+                if radius > 0.0 && radius == h * 0.5 { capped = capped + 1 }
+            }
+        }
+        assert capped == 6
+    }
+}
+
+test "margin collapsing, inline-blocks, shrink, min-content and static positions match Chrome" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let d = canvas(1920, 1080)
+        let box = d.add(0, SceneNode { position: Position.Absolute, left: 100.0, top: 50.0, width: px(600.0) })
+        d.label(box, SceneNode { margin_top: 20.0, margin_bottom: 20.0, font_size: 20.0, bg_color: MARK }, "alpha")
+        let outer = d.add(box, SceneNode { margin_top: 35.0, bg_color: MARK })
+        d.add(outer, SceneNode { margin_top: 50.0, height: px(10.0), bg_color: MARK })
+        let line = d.add(box, SceneNode { font_size: 30.0, bg_color: MARK })
+        d.text(line, "aa ")
+        d.label(line, SceneNode {
+            display: Display.InlineBlock, font_size: 50.0, bg_color: MARK,
+            pad_top: 10.0, pad_right: 10.0, pad_bottom: 10.0, pad_left: 10.0,
+            margin_top: 3.0, margin_right: 3.0, margin_bottom: 3.0, margin_left: 3.0,
+        }, "big")
+        d.text(line, " bb")
+        d.add(line, SceneNode { display: Display.InlineBlock, width: px(20.0), height: px(90.0), bg_color: MARK })
+
+        let shrink = d.add(box, SceneNode { display: Display.Flex, width: px(500.0), row_gap: 10.0, col_gap: 10.0 })
+        d.add(shrink, SceneNode { width: px(400.0), height: px(20.0), bg_color: MARK })
+        d.add(shrink, SceneNode { width: px(300.0), height: px(20.0), pad_left: 30.0, pad_right: 30.0, bg_color: MARK })
+        d.add(shrink, SceneNode { flex_shrink: 0.0, flex_basis: px(50.0), bg_color: MARK })
+
+        let grow = d.add(box, SceneNode { display: Display.Flex, width: px(500.0) })
+        d.add(grow, flex1(SceneNode { max_width: 60.0, height: px(20.0), bg_color: MARK }))
+        d.add(grow, SceneNode { flex_grow: 2.0, flex_basis: pct(0.0), bg_color: MARK })
+        d.label(grow, flex1(SceneNode { bg_color: MARK }), "unbreakablewordhere")
+
+        let wrap = d.add(box, SceneNode {
+            display: Display.Flex, flex_wrap: true, width: px(300.0), height: px(200.0), row_gap: 10.0,
+            justify_content: JustifyContent.SpaceBetween,
+        })
+        d.add(wrap, SceneNode { width: px(100.0), bg_color: MARK })
+        d.add(wrap, SceneNode { width: px(120.0), bg_color: MARK })
+        d.add(wrap, SceneNode { width: px(140.0), height: px(20.0), bg_color: MARK })
+
+        let holder = d.add(box, SceneNode {
+            display: Display.Flex, height: px(100.0), justify_content: JustifyContent.Center,
+            align_items: AlignItems.Center, bg_color: MARK,
+        })
+        d.add(holder, SceneNode { position: Position.Absolute, width: px(40.0), height: px(20.0), bg_color: MARK })
+        d.label(holder, SceneNode {
+            position: Position.Absolute, right: 10.0, bottom: 5.0, bg_color: MARK,
+            pad_top: 4.0, pad_right: 4.0, pad_bottom: 4.0, pad_left: 4.0,
+        }, "abs text")
+        assert matches(layout_sir(encode_sir(d), fonts)?, fonts, chrome_misc(), 0.25)
+    }
+}
+
+test "progress bar resolves percentages of its track" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        for p in [0.0f32, 12.5, 100.0] {
+            let d = canvas(1920, 1080)
+            let track = d.add(0, SceneNode { height: px(10.0), bg_color: 0x2B3454FF })
+            d.add(track, SceneNode { height: pct(100.0), width: pct(p), bg_color: MARK })
+            let seen: f32 = 0.0
+            for cmd in layout_sir(encode_sir(d), fonts)?.cmds {
+                if cmd is DrawCmd.FillRect { w, h, color, .. } {
+                    if color == MARK { seen = w }
+                    assert h == 10.0
+                }
+            }
+            assert seen == 1920.0 * p / 100.0
+        }
+    }
+}
+
+/// One letter per command.
+priv fn shape(list: DrawList) -> str {
+    let out = ""
+    for cmd in list.cmds {
+        out.push(match cmd {
+            DrawCmd.PushLayer { .. } => "(",
+            DrawCmd.PopLayer => ")",
+            DrawCmd.BoxShadow { .. } => "s",
+            DrawCmd.FillRect { .. } => "f",
+            DrawCmd.FillLinearGradient { .. } => "g",
+            DrawCmd.StrokeRect { .. } => "b",
+            DrawCmd.TextRun { .. } => "t",
+        })
+    }
+    out
+}
+
+test "draws in painter's order with layers" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let move_y = Transform2D { m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, tx: 0.0, ty: 40.0 }
+        let identity = Transform2D { ty: 0.0, ..move_y }
+        let d = canvas(400, 300)
+        let card = d.add(0, SceneNode {
+            width: px(100.0), height: px(50.0), opacity: 0.5, transform: .Some(move_y), bg_color: MARK,
+            shadow: .Some(BoxShadow { dx: 0.0, dy: 24.0, blur: 48.0, spread: 0.0, color: 0x00000059 }),
+            grad_angle: 90.0, grad_stops: [GradStop { pos: 0.0, color: MARK }, GradStop { pos: 1.0, color: 0xFFFFFFFF }],
+            border_width: 2.0, border_color: MARK,
+        })
+        d.text(card, "hi")
+        // Painted before the lifted card, although it comes later in the tree.
+        d.label(0, SceneNode { height: px(20.0), bg_color: MARK }, "plain")
+        d.label(0, SceneNode { transform: .Some(identity) }, "identity needs no layer")
+        d.label(0, SceneNode { opacity: 0.0, bg_color: MARK }, "invisible")
+        d.label(0, SceneNode { display: Display.None, bg_color: MARK }, "gone")
+        let list = layout_sir(encode_sir(d), fonts)?
+        assert shape(list) == "ft(sfgbt)t"
+        let layers: u64 = 0
+        for cmd in list.cmds {
+            if cmd is DrawCmd.PushLayer { opacity, has_transform, cx, cy, ty, .. } {
+                layers = layers + 1
+                // Content-box 100x50 plus a 2 px border.
+                assert opacity == 0.5 && has_transform && cx == 52.0 && cy == 27.0 && ty == 40.0
+            }
+        }
+        assert layers == 1
+    }
+}
+
+test "deeply nested flex stays linear and odd input ends" {
+    provide { std.sys.Host } {
+        let fonts = load_fonts()?
+        let d = canvas(1920, 1080)
+        let at: i32 = 0
+        for i in 0u64..200 {
+            at = d.add(at, SceneNode {
+                display: Display.Flex, flex_grow: 1.0,
+                flex_direction: if i % 2 == 0 { FlexDirection.Row } else { FlexDirection.Column },
+            })
+        }
+        d.text(at, "deep")
+        let bad = d.add(0, SceneNode { display: Display.Flex, width: px(std.f32.NAN) })
+        d.label(bad, SceneNode { flex_grow: std.f32.INFINITY }, "a b")
+        d.label(bad, SceneNode { flex_grow: std.f32.NAN, flex_shrink: std.f32.INFINITY }, "c")
+        assert layout_sir(encode_sir(d), fonts)?.cmds.len() >= 1
+    }
+}

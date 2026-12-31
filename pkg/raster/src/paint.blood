@@ -1,0 +1,991 @@
+namespace raster
+
+/// Paints draw lists. Owns the glyph cache, layer surfaces and scratch buffers, all reused from
+/// frame to frame, so keep one per thread for as long as frames are rendered.
+pub struct Rasterizer {
+    pub atlas: FontAtlas,
+    /// Surfaces of layers that aren't open right now.
+    pool: Vec<Canvas>,
+    segs: Vec<GradSeg>,
+    /// One row of gradient pixels.
+    row: Vec<u8>,
+    /// One row of shadow coverage.
+    mask: Vec<u8>,
+    shadows: Vec<ShadowMask>,
+    next_shadow: u64,
+    blur_a: Vec<f32>,
+    blur_b: Vec<f32>,
+    blur_sum: Vec<f32>,
+    vec: VectorPainter,
+}
+
+pub fn Rasterizer.new(move atlas: FontAtlas) -> Rasterizer {
+    Rasterizer {
+        atlas: move atlas,
+        pool: Vec.new<Canvas>(),
+        segs: Vec.new<GradSeg>(),
+        row: Vec.new<u8>(),
+        mask: Vec.new<u8>(),
+        shadows: Vec.new<ShadowMask>(),
+        next_shadow: 0u64,
+        blur_a: Vec.new<f32>(),
+        blur_b: Vec.new<f32>(),
+        blur_sum: Vec.new<f32>(),
+        vec: new_vector_painter(),
+    }
+}
+
+/// Paints `list` over what `canvas` already holds; call `Canvas.clear` first for a fresh frame.
+/// Layers, clips and blurs left open at the end are closed, and a pop without its push is ignored.
+pub fn Rasterizer.render(mut r: Rasterizer, list: DrawList, mut canvas: Canvas) {
+    let _ = paint_range(mut r, list.cmds, 0u64, full_env(canvas, 0.0, 0.0, 0u32), mut canvas)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command walk and layers
+// ---------------------------------------------------------------------------------------------
+
+/// The pixels commands may touch, `x0 <= x < x1` and `y0 <= y < y1`; always inside the target.
+@derive(Copy)
+priv struct PixelClip { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+/// What a run of commands is painted with: its offset, its clip, the kind of push it belongs to (0 at
+/// the top) and the kinds of all pushes open on this target.
+@derive(Copy)
+priv struct Env { ox: f32, oy: f32, clip: PixelClip, kind: u32, open: u32 }
+
+priv const LAYER: u32 = 1u32
+priv const CLIP: u32 = 2u32
+priv const BLUR: u32 = 4u32
+
+priv fn full_env(c: Canvas, ox: f32, oy: f32, kind: u32) -> Env {
+    Env { ox, oy, clip: PixelClip { x0: 0u64, y0: 0u64, x1: c.width.to_u64(), y1: c.height.to_u64() }, kind, open: kind }
+}
+
+priv fn Env.enter(e: Env, kind: u32) -> Env { Env { ox: e.ox, oy: e.oy, clip: e.clip, kind, open: e.open | kind } }
+
+/// The kind of push `c` opens, or 0.
+priv fn push_kind(c: DrawCmd) -> u32 {
+    if c is .PushLayer { .. } { return LAYER }
+    if c is .PushClipRect { .. } { return CLIP }
+    if c is .PushBlur { .. } { return BLUR }
+    0u32
+}
+
+/// The kind of push `c` closes, or 0.
+priv fn pop_kind(c: DrawCmd) -> u32 {
+    if c is .PopLayer { return LAYER }
+    if c is .PopClip { return CLIP }
+    if c is .PopBlur { return BLUR }
+    0u32
+}
+
+/// Local to target pixels: `x' = a x + c y + e`, `y' = b x + d y + f`.
+@derive(Copy)
+priv struct Affine { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32 }
+
+@derive(Copy)
+priv struct Bounds { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+priv fn no_bounds() -> Bounds { Bounds { x0: std.f32.INFINITY, y0: std.f32.INFINITY, x1: std.f32.NEG_INFINITY, y1: std.f32.NEG_INFINITY } }
+
+priv fn Bounds.union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { x0: std.f32.min(a.x0, b.x0), y0: std.f32.min(a.y0, b.y0), x1: std.f32.max(a.x1, b.x1), y1: std.f32.max(a.y1, b.y1) }
+}
+
+priv fn Bounds.intersect(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { x0: std.f32.max(a.x0, b.x0), y0: std.f32.max(a.y0, b.y0), x1: std.f32.min(a.x1, b.x1), y1: std.f32.min(a.y1, b.y1) }
+}
+
+priv fn Bounds.is_empty(b: Bounds) -> bool { !(b.x1 > b.x0 && b.y1 > b.y0) }
+
+priv fn Bounds.grow(b: Bounds, by: f32) -> Bounds {
+    Bounds { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by }
+}
+
+/// Bounding box of a transformed box.
+priv fn Affine.map(m: Affine, b: Bounds) -> Bounds {
+    if b.is_empty() { return no_bounds() }
+    let xa = m.a * b.x0
+    let xb = m.a * b.x1
+    let xc = m.c * b.y0
+    let xd = m.c * b.y1
+    let ya = m.b * b.x0
+    let yb = m.b * b.x1
+    let yc = m.d * b.y0
+    let yd = m.d * b.y1
+    Bounds {
+        x0: std.f32.min(xa, xb) + std.f32.min(xc, xd) + m.e,
+        y0: std.f32.min(ya, yb) + std.f32.min(yc, yd) + m.f,
+        x1: std.f32.max(xa, xb) + std.f32.max(xc, xd) + m.e,
+        y1: std.f32.max(ya, yb) + std.f32.max(yc, yd) + m.f,
+    }
+}
+
+/// The matrix of a layer whose parent is offset by `(ox, oy)`.
+priv fn layer_affine(cx: f32, cy: f32, m00: f32, m01: f32, m10: f32, m11: f32, tx: f32, ty: f32, ox: f32, oy: f32) -> Affine {
+    Affine {
+        a: m00, b: m10, c: m01, d: m11,
+        e: cx - m00 * cx - m01 * cy + tx + ox,
+        f: cy - m10 * cx - m11 * cy + ty + oy,
+    }
+}
+
+/// True when the linear part moves nothing on a screen-sized layer by a visible amount, as at the
+/// tail of a spring that settles on `scale(1)`.
+priv fn is_translation(m00: f32, m01: f32, m10: f32, m11: f32) -> bool {
+    let e = 0.0001f32
+    std.f32.abs(m00 - 1.0) < e && std.f32.abs(m11 - 1.0) < e && std.f32.abs(m01) < e && std.f32.abs(m10) < e
+}
+
+/// Index just past the pop that closes the `kind` whose content starts at `from`.
+priv fn skip_group(cmds: [DrawCmd], from: u64, kind: u32) -> u64 {
+    let depth = 1u64
+    let i = from
+    while i < cmds.len() && depth > 0u64 {
+        if push_kind(cmds[i]) == kind { depth = depth + 1u64 }
+        if pop_kind(cmds[i]) == kind { depth = depth - 1u64 }
+        i = i + 1u64
+    }
+    i
+}
+
+/// Paints until the enclosing push's own pop or the end; returns the index after it. A pop that
+/// belongs further out also ends the run, but is left for its owner.
+priv fn paint_range(mut r: Rasterizer, cmds: [DrawCmd], from: u64, env: Env, mut dst: Canvas) -> u64 {
+    let ox = env.ox
+    let oy = env.oy
+    let k = env.clip
+    let i = from
+    while i < cmds.len() {
+        match cmds[i] {
+            .PopLayer | .PopClip | .PopBlur => {
+                let kind = pop_kind(cmds[i])
+                if kind == env.kind { return i + 1u64 }
+                if (env.open & kind) != 0u32 { return i }
+            },
+            .PushClipRect { x, y, w, h, radius } => {
+                i = paint_clipped(mut r, cmds, i + 1u64, rrect(x + ox, y + oy, w, h, radius), env, mut dst)
+                continue
+            },
+            .PushBlur { radius } => {
+                i = paint_blurred(mut r, cmds, i + 1u64, radius, env, mut dst)
+                continue
+            },
+            .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty } => {
+                let alpha = cov8(std.f32.clamp(opacity, 0.0, 1.0))
+                let moved = has_transform && is_translation(m00, m01, m10, m11)
+                if alpha == 0u32 {
+                    i = skip_group(cmds, i + 1u64, LAYER)
+                } else if has_transform && !moved {
+                    let m = layer_affine(cx, cy, m00, m01, m10, m11, tx, ty, ox, oy)
+                    i = paint_transformed(mut r, cmds, i + 1u64, m, alpha, k, mut dst)
+                } else {
+                    let inner = env.enter(LAYER)
+                    if moved { inner.ox = ox + tx; inner.oy = oy + ty }
+                    i = if alpha == 255u32 {
+                        paint_range(mut r, cmds, i + 1u64, inner, mut dst)
+                    } else {
+                        paint_group(mut r, cmds, i + 1u64, inner, alpha, mut dst)
+                    }
+                }
+                continue
+            },
+            .FillRect { x, y, w, h, radius, color } => fill_rrect(mut dst, k, rrect(x + ox, y + oy, w, h, radius), color),
+            .StrokeRect { x, y, w, h, radius, border_width, color } => {
+                stroke_rrect(mut dst, k, rrect(x + ox, y + oy, w, h, radius), border_width, color)
+            },
+            .FillLinearGradient { x, y, w, h, radius, angle_deg, stops } => {
+                fill_gradient(mut r, mut dst, k, rrect(x + ox, y + oy, w, h, radius), angle_deg, stops)
+            },
+            .BoxShadow { x, y, w, h, radius, dx, dy, blur, spread, color } => {
+                // The shadow stops at the box. Under an opaque fill it runs one pixel further, or
+                // the antialiased edge would let the backdrop shine through.
+                let covered = false
+                if i + 1u64 < cmds.len() {
+                    if cmds[i + 1u64] is .FillRect { x: fx, y: fy, w: fw, h: fh, color: fc, .. } {
+                        covered = fx == x && fy == y && fw == w && fh == h && (fc & 255u32) == 255u32
+                    }
+                }
+                let hole = rrect(x + ox, y + oy, w, h, radius)
+                if covered { hole = hole.inset(1.0) }
+                box_shadow(mut r, mut dst, k, shadow_shape(x + ox + dx, y + oy + dy, w, h, radius, spread), blur, color, hole)
+            },
+            .TextRun { x, y_baseline, font_size, font_weight, color, text } => {
+                draw_text(mut r.atlas, mut dst, k, x + ox, y_baseline + oy, font_size, 0.0, face_index(font_weight), 0.0, color, text)
+            },
+            .TextRunEx { x, y_baseline, font_size, letter_spacing, font_family, font_style, font_weight, color, stroke_color, stroke_width, stroke_first, shadow_blur, shadow_dx, shadow_dy, shadow_color, text } => {
+                let t = TextSpec {
+                    x: x + ox, y: y_baseline + oy, size: font_size, spacing: letter_spacing,
+                    face: r.atlas.find_face(font_family, font_weight, font_style == 1u8),
+                    fill: color, stroke: stroke_color, stroke_width, stroke_first,
+                }
+                paint_text(mut r.vec, mut r.atlas, mut dst, k, t, Glow { blur: shadow_blur, dx: shadow_dx, dy: shadow_dy, color: shadow_color }, text)
+            },
+            .FillRadialGradient { x, y, w, h, radius, is_circle, cx0, cy0, r0, cx1, cy1, r1, stops } => {
+                let g = RadialGrad { cx0: cx0 + ox, cy0: cy0 + oy, r0, cx1: cx1 + ox, cy1: cy1 + oy, r1 }
+                fill_radial(mut r, mut dst, k, rrect(x + ox, y + oy, w, h, radius), is_circle, g, stops)
+            },
+            .FillCircle { cx, cy, rx, ry, start_angle_deg, end_angle_deg, closed, color, shadow_blur, shadow_dx, shadow_dy, shadow_color } => {
+                let a = ArcSpec { cx: cx + ox, cy: cy + oy, rx, ry, start: start_angle_deg, end: end_angle_deg, closed }
+                paint_disc(mut r.vec, mut dst, k, a, color, Glow { blur: shadow_blur, dx: shadow_dx, dy: shadow_dy, color: shadow_color })
+            },
+            .StrokeCircle { cx, cy, rx, ry, start_angle_deg, end_angle_deg, closed, line_cap, line_width, color, dashes, shadow_blur, shadow_dx, shadow_dy, shadow_color } => {
+                let a = ArcSpec { cx: cx + ox, cy: cy + oy, rx, ry, start: start_angle_deg, end: end_angle_deg, closed }
+                paint_ring(mut r.vec, mut dst, k, a, line_cap, line_width, color, dashes, Glow { blur: shadow_blur, dx: shadow_dx, dy: shadow_dy, color: shadow_color })
+            },
+            .PathCmd { flags, line_cap, line_join, fill_color, stroke_color, line_width, arrow_size, shadow_blur, shadow_dx, shadow_dy, shadow_color, dashes, points } => {
+                let p = PathSpec { ox, oy, flags, cap: line_cap, join: line_join, fill: fill_color, stroke: stroke_color, width: line_width, arrow: arrow_size }
+                paint_path(mut r.vec, mut dst, k, p, dashes, points, Glow { blur: shadow_blur, dx: shadow_dx, dy: shadow_dy, color: shadow_color })
+            },
+        }
+        i = i + 1u64
+    }
+    i
+}
+
+/// Box of everything painted by the content of a `kind`, in the space `(ox, oy)` maps to.
+priv fn content_bounds(mut atlas: FontAtlas, cmds: [DrawCmd], from: u64, kind: u32, ox: f32, oy: f32) -> Bounds {
+    let b = no_bounds()
+    let i = from
+    while i < cmds.len() {
+        match cmds[i] {
+            .PopLayer | .PopClip | .PopBlur => { if pop_kind(cmds[i]) == kind { return b } },
+            .PushClipRect { x, y, w, h, .. } => {
+                let q = Bounds { x0: x + ox, y0: y + oy, x1: x + ox + w, y1: y + oy + h }
+                let inner = content_bounds(mut atlas, cmds, i + 1u64, CLIP, ox, oy).intersect(q)
+                if !inner.is_empty() { b = b.union(inner) }
+                i = skip_group(cmds, i + 1u64, CLIP)
+                continue
+            },
+            .PushBlur { radius } => {
+                let inner = content_bounds(mut atlas, cmds, i + 1u64, BLUR, ox, oy)
+                if !inner.is_empty() { b = b.union(inner.grow(glow_reach(radius))) }
+                i = skip_group(cmds, i + 1u64, BLUR)
+                continue
+            },
+            .PushLayer { opacity, has_transform, cx, cy, m00, m01, m10, m11, tx, ty } => {
+                if opacity > 0.0 {
+                    let inner = content_bounds(mut atlas, cmds, i + 1u64, LAYER, 0.0, 0.0)
+                    let m = if has_transform {
+                        layer_affine(cx, cy, m00, m01, m10, m11, tx, ty, ox, oy)
+                    } else {
+                        Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: ox, f: oy }
+                    }
+                    // Resampling spreads edges by up to a pixel.
+                    b = b.union(m.map(inner).grow(1.0))
+                }
+                i = skip_group(cmds, i + 1u64, LAYER)
+                continue
+            },
+            .FillRect { x, y, w, h, .. } | .StrokeRect { x, y, w, h, .. } | .FillLinearGradient { x, y, w, h, .. } | .FillRadialGradient { x, y, w, h, .. } => {
+                b = b.union(Bounds { x0: x + ox, y0: y + oy, x1: x + ox + w, y1: y + oy + h })
+            },
+            .BoxShadow { x, y, w, h, dx, dy, blur, spread, .. } => {
+                let s = Bounds { x0: x + ox + dx, y0: y + oy + dy, x1: x + ox + dx + w, y1: y + oy + dy + h }
+                b = b.union(s.grow(spread + (blur_box(blur) * 3u64 / 2u64 + 2u64).to_f32()))
+            },
+            .TextRun { x, y_baseline, font_size, font_weight, text, .. } => {
+                let w = atlas.measure(text, font_size, font_weight)
+                let y = y_baseline + oy
+                // Generous: no Inter glyph reaches further from its pen or baseline.
+                b = b.union(Bounds {
+                    x0: x + ox - font_size * 0.5, y0: y - font_size * 1.4,
+                    x1: x + ox + w + font_size * 0.5, y1: y + font_size * 0.6,
+                })
+            },
+            .TextRunEx { x, y_baseline, font_size, letter_spacing, font_family, font_style, font_weight, stroke_color, stroke_width, shadow_blur, shadow_dx, shadow_dy, shadow_color, text, .. } => {
+                let face = atlas.find_face(font_family, font_weight, font_style == 1u8)
+                let (x0, y0, x1, y1) = text_box(mut atlas, x + ox, y_baseline + oy, font_size, letter_spacing, face, if (stroke_color & 255u32) != 0u32 { stroke_width } else { 0.0f32 }, text)
+                b = b.union(with_glow(Bounds { x0, y0, x1, y1 }, Glow { blur: shadow_blur, dx: shadow_dx, dy: shadow_dy, color: shadow_color }))
+            },
+            .FillCircle { cx, cy, rx, ry, shadow_blur, shadow_dx, shadow_dy, shadow_color, .. } => {
+                let q = Bounds { x0: cx + ox - rx, y0: cy + oy - ry, x1: cx + ox + rx, y1: cy + oy + ry }
+                b = b.union(with_glow(q, Glow { blur: shadow_blur, dx: shadow_dx, dy: shadow_dy, color: shadow_color }))
+            },
+            .StrokeCircle { cx, cy, rx, ry, closed, line_width, shadow_blur, shadow_dx, shadow_dy, shadow_color, .. } => {
+                // Corners at the centre of a slice may be mitred.
+                let by = if closed { line_width * 5.0 } else { line_width }
+                let q = Bounds { x0: cx + ox - rx, y0: cy + oy - ry, x1: cx + ox + rx, y1: cy + oy + ry }
+                b = b.union(with_glow(q.grow(by), Glow { blur: shadow_blur, dx: shadow_dx, dy: shadow_dy, color: shadow_color }))
+            },
+            .PathCmd { flags, line_join, stroke_color, line_width, arrow_size, points, shadow_blur, shadow_dx, shadow_dy, shadow_color, .. } => {
+                let q = no_bounds()
+                for j in 0u64..points.len() / 2u64 {
+                    let px = points[j * 2u64] + ox
+                    let py = points[j * 2u64 + 1u64] + oy
+                    if !std.f32.is_finite(px) || !std.f32.is_finite(py) { continue }
+                    q = q.union(Bounds { x0: px, y0: py, x1: px, y1: py })
+                }
+                if (stroke_color & 255u32) != 0u32 {
+                    let by = if line_join == JOIN_MITER && points.len() > 4u64 { line_width * 5.0 } else { line_width }
+                    if (flags & (PATH_START_ARROW | PATH_END_ARROW)) != 0u8 { by = std.f32.max(by, arrow_size * 1.5) }
+                    q = q.grow(std.f32.max(by, 0.0))
+                }
+                b = b.union(with_glow(q, Glow { blur: shadow_blur, dx: shadow_dx, dy: shadow_dy, color: shadow_color }))
+            },
+        }
+        i = i + 1u64
+    }
+    b
+}
+
+/// `b` and the shadow it casts.
+priv fn with_glow(b: Bounds, g: Glow) -> Bounds {
+    if (g.color & 255u32) == 0u32 || b.x0 > b.x1 { return b }
+    let s = Bounds { x0: b.x0 + g.dx, y0: b.y0 + g.dy, x1: b.x1 + g.dx, y1: b.y1 + g.dy }
+    b.union(s.grow(glow_reach(g.blur * 0.5)))
+}
+
+priv fn clip_bounds(k: PixelClip) -> Bounds { Bounds { x0: k.x0.to_f32(), y0: k.y0.to_f32(), x1: k.x1.to_f32(), y1: k.y1.to_f32() } }
+
+priv fn take_surface(mut r: Rasterizer, b: Bounds) -> Canvas {
+    let s = r.pool.pop() ?? Canvas.new(0u32, 0u32)
+    canvas_reset(mut s, (b.x1 - b.x0).to_u32(), (b.y1 - b.y0).to_u32())
+    s
+}
+
+/// `b` out to whole pixels.
+priv fn Bounds.round_out(b: Bounds) -> Bounds {
+    Bounds { x0: std.f32.floor(b.x0), y0: std.f32.floor(b.y0), x1: std.f32.ceil(b.x1), y1: std.f32.ceil(b.y1) }
+}
+
+/// A layer that only needs grouping: pixel-aligned surface, blended back with `alpha`.
+priv fn paint_group(mut r: Rasterizer, cmds: [DrawCmd], from: u64, env: Env, alpha: u32, mut dst: Canvas) -> u64 {
+    let b = content_bounds(mut r.atlas, cmds, from, LAYER, env.ox, env.oy).intersect(clip_bounds(env.clip))
+    if b.is_empty() { return skip_group(cmds, from, LAYER) }
+    b = b.round_out()
+    let s = take_surface(mut r, b)
+    let next = paint_range(mut r, cmds, from, full_env(s, env.ox - b.x0, env.oy - b.y0, LAYER), mut s)
+    let x = b.x0.to_u64()
+    let y = b.y0.to_u64()
+    let w = s.width.to_u64()
+    let stride = dst.width.to_u64()
+    for j in 0u64..s.height.to_u64() {
+        blend_pixels(mut dst.pixels, ((y + j) * stride + x) * 4u64, s.pixels, j * w * 4u64, w, alpha)
+    }
+    r.pool.push(move s)
+    next
+}
+
+/// Content cut to `q`. Pixel-aligned rectangles only narrow the clip; so do shapes whose edge the
+/// content doesn't reach. Anything else is painted on its own surface and blended through the shape.
+priv fn paint_clipped(mut r: Rasterizer, cmds: [DrawCmd], from: u64, q: RRect, env: Env, mut dst: Canvas) -> u64 {
+    let k = env.clip
+    let inner = env.enter(CLIP)
+    let edge = Bounds { x0: q.x0, y0: q.y0, x1: q.x1, y1: q.y1 }
+    let area = edge.intersect(clip_bounds(k))
+    if area.is_empty() { return skip_group(cmds, from, CLIP) }
+    let sharp = q.r < 0.5 && area.x0 == std.f32.floor(area.x0) && area.y0 == std.f32.floor(area.y0) && area.x1 == std.f32.floor(area.x1) && area.y1 == std.f32.floor(area.y1)
+    if sharp {
+        inner.clip = PixelClip { x0: area.x0.to_u64(), y0: area.y0.to_u64(), x1: area.x1.to_u64(), y1: area.y1.to_u64() }
+        return paint_range(mut r, cmds, from, inner, mut dst)
+    }
+    let b = content_bounds(mut r.atlas, cmds, from, CLIP, env.ox, env.oy)
+    // The square inside the corners, less a pixel of antialiasing.
+    let safe = edge.grow(0.0 - q.r * 0.293 - 1.0)
+    if b.x0 >= safe.x0 && b.y0 >= safe.y0 && b.x1 <= safe.x1 && b.y1 <= safe.y1 {
+        return paint_range(mut r, cmds, from, inner, mut dst)
+    }
+    b = b.intersect(area)
+    if b.is_empty() { return skip_group(cmds, from, CLIP) }
+    b = b.round_out()
+    let s = take_surface(mut r, b)
+    let next = paint_range(mut r, cmds, from, full_env(s, env.ox - b.x0, env.oy - b.y0, CLIP), mut s)
+    let x0 = b.x0.to_u64()
+    let y0 = b.y0.to_u64()
+    let w = s.width.to_u64()
+    let stride = dst.width.to_u64()
+    for j in 0u64..s.height.to_u64() {
+        let y = y0 + j
+        let row = y * stride
+        let from_row = j * w
+        let (a, e) = q.flat_span(y, stride)
+        a = std.num.max(a, x0)
+        e = std.num.min(e, x0 + w)
+        if e <= a { a = x0 + w; e = a }
+        for x in x0..a { blend_px(mut dst.pixels, (row + x) * 4u64, std.bytes.load_u32_le(s.pixels, (from_row + x - x0) * 4u64), cov8(rrect_cov(q, x, y))) }
+        blend_pixels(mut dst.pixels, (row + a) * 4u64, s.pixels, (from_row + a - x0) * 4u64, e - a, cov8(overlap(y, q.y0, q.y1)))
+        for x in e..x0 + w { blend_px(mut dst.pixels, (row + x) * 4u64, std.bytes.load_u32_le(s.pixels, (from_row + x - x0) * 4u64), cov8(rrect_cov(q, x, y))) }
+    }
+    r.pool.push(move s)
+    next
+}
+
+/// Content blurred as one picture. What lies outside the clip still bleeds into it.
+priv fn paint_blurred(mut r: Rasterizer, cmds: [DrawCmd], from: u64, radius: f32, env: Env, mut dst: Canvas) -> u64 {
+    if !(radius > 0.05) { return paint_range(mut r, cmds, from, env.enter(BLUR), mut dst) }
+    let sigma = std.f32.min(radius, MAX_SIGMA)
+    let b = content_bounds(mut r.atlas, cmds, from, BLUR, env.ox, env.oy).intersect(clip_bounds(env.clip).grow(glow_reach(sigma)))
+    if b.is_empty() || env.clip.x1 <= env.clip.x0 || env.clip.y1 <= env.clip.y0 { return skip_group(cmds, from, BLUR) }
+    b = b.round_out()
+    let s = take_surface(mut r, b)
+    let next = paint_range(mut r, cmds, from, full_env(s, env.ox - b.x0, env.oy - b.y0, BLUR), mut s)
+    blur_surface(mut r.vec, mut dst, env.clip, s, b.x0, b.y0, sigma)
+    r.pool.push(move s)
+    next
+}
+
+/// A scaled, rotated or skewed layer: painted upright on its own surface, then resampled.
+priv fn paint_transformed(mut r: Rasterizer, cmds: [DrawCmd], from: u64, m: Affine, alpha: u32, k: PixelClip, mut dst: Canvas) -> u64 {
+    let det = m.a * m.d - m.b * m.c
+    if !(std.f32.abs(det) > 0.000001) { return skip_group(cmds, from, LAYER) }
+    let id = 1.0 / det
+    let inv = Affine {
+        a: m.d * id, b: 0.0 - m.b * id, c: 0.0 - m.c * id, d: m.a * id,
+        e: (m.c * m.f - m.d * m.e) * id, f: (m.b * m.e - m.a * m.f) * id,
+    }
+    // Only what can reach the target, plus a clear border so edges fade out when sampled.
+    let b = content_bounds(mut r.atlas, cmds, from, LAYER, 0.0, 0.0).intersect(inv.map(clip_bounds(k)).grow(2.0))
+    if b.is_empty() { return skip_group(cmds, from, LAYER) }
+    b = Bounds { x0: std.f32.floor(b.x0) - 1.0, y0: std.f32.floor(b.y0) - 1.0, x1: std.f32.ceil(b.x1) + 1.0, y1: std.f32.ceil(b.y1) + 1.0 }
+    let s = take_surface(mut r, b)
+    let next = paint_range(mut r, cmds, from, full_env(s, 0.0 - b.x0, 0.0 - b.y0, LAYER), mut s)
+    let area = m.map(b).intersect(clip_bounds(k))
+    if !area.is_empty() {
+        let to_surface = Affine { a: inv.a, b: inv.b, c: inv.c, d: inv.d, e: inv.e - b.x0, f: inv.f - b.y0 }
+        blit_affine(mut dst, s, to_surface, area, alpha)
+    }
+    r.pool.push(move s)
+    next
+}
+
+/// Where `0 <= v0 + i * dv <= hi` holds, intersected with `lo..end`.
+priv fn clip_linear(v0: f32, dv: f32, hi: f32, lo: f32, end: f32) -> (f32, f32) {
+    if std.f32.abs(dv) < 0.0000001 {
+        return if v0 >= 0.0 && v0 <= hi { (lo, end) } else { (lo, lo) }
+    }
+    let p = (0.0 - v0) / dv
+    let q = (hi - v0) / dv
+    (std.f32.max(lo, std.f32.min(p, q)), std.f32.min(end, std.f32.max(p, q) + 1.0))
+}
+
+/// Bilinear source-over of `src`, whose texels `m` finds for target positions inside `area`.
+@overflow(wrap)
+priv fn blit_affine(mut dst: Canvas, src: Canvas, m: Affine, area: Bounds, alpha: u32) {
+    let sw = src.width.to_u64()
+    let sh = src.height.to_u64()
+    let stride = dst.width.to_u64()
+    let sp: [u8] = src.pixels
+    let xa = std.f32.floor(area.x0)
+    let xb = std.f32.ceil(area.x1)
+    for y in std.f32.floor(area.y0).to_u64()..std.f32.ceil(area.y1).to_u64() {
+        let py = y.to_f32() + 0.5
+        // Texel centres sit at .5, hence the shift.
+        let u0 = m.a * 0.5 + m.c * py + m.e - 0.5
+        let v0 = m.b * 0.5 + m.d * py + m.f - 0.5
+        let (a1, b1) = clip_linear(u0, m.a, (sw - 1u64).to_f32(), xa, xb)
+        let (a2, b2) = clip_linear(v0, m.b, (sh - 1u64).to_f32(), a1, b1)
+        if !(b2 > a2) { continue }
+        for x in a2.to_u64()..std.f32.ceil(b2).to_u64() {
+            let fx = x.to_f32()
+            let u = u0 + m.a * fx
+            let v = v0 + m.b * fx
+            if u < 0.0 || v < 0.0 { continue }
+            let iu = u.to_u64()
+            let iv = v.to_u64()
+            if iu + 1u64 >= sw || iv + 1u64 >= sh { continue }
+            let at = (iv * sw + iu) * 4u64
+            let below = at + sw * 4u64
+            let wu = ((u - iu.to_f32()) * 256.0).to_u32()
+            let wv = ((v - iv.to_f32()) * 256.0).to_u32()
+            let top = lerp32(std.bytes.load_u32_le(sp, at), std.bytes.load_u32_le(sp, at + 4u64), wu)
+            let bottom = lerp32(std.bytes.load_u32_le(sp, below), std.bytes.load_u32_le(sp, below + 4u64), wu)
+            blend_px(mut dst.pixels, (y * stride + x) * 4u64, lerp32(top, bottom, wv), alpha)
+        }
+    }
+}
+
+/// `a + (b - a) * w / 256` on all four channels, rounded; `w` is in `0..=256`.
+@inline(always) @overflow(wrap)
+priv fn lerp32(a: u32, b: u32, w: u32) -> u32 {
+    let n = 256u32 - w
+    let rb = (((a & LO) * n + (b & LO) * w + HALF) >> 8u32) & LO
+    let ag = (((a >> 8u32) & LO) * n + ((b >> 8u32) & LO) * w + HALF) & 0xff00ff00u32
+    rb | ag
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rounded rectangles
+// ---------------------------------------------------------------------------------------------
+
+/// A rounded rectangle in target pixels; `r` never exceeds half a side.
+@derive(Copy)
+priv struct RRect { x0: f32, y0: f32, x1: f32, y1: f32, r: f32 }
+
+priv fn rrect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> RRect {
+    RRect { x0: x, y0: y, x1: x + w, y1: y + h, r: std.f32.max(std.f32.min(radius, std.f32.min(w, h) * 0.5), 0.0) }
+}
+
+priv fn RRect.is_empty(q: RRect) -> bool { !(q.x1 > q.x0 && q.y1 > q.y0) }
+
+priv fn RRect.inset(q: RRect, by: f32) -> RRect {
+    rrect(q.x0 + by, q.y0 + by, q.x1 - q.x0 - 2.0 * by, q.y1 - q.y0 - 2.0 * by, std.f32.max(q.r - by, 0.0))
+}
+
+/// How much of pixel row or column `i` the range `a..b` covers.
+@inline(always)
+priv fn overlap(i: u64, a: f32, b: f32) -> f32 {
+    let f = i.to_f32()
+    std.f32.max(std.f32.min(f + 1.0, b) - std.f32.max(f, a), 0.0)
+}
+
+/// Coverage of one pixel: exact on straight edges, distance to the arc in the corners.
+@inline
+priv fn rrect_cov(q: RRect, x: u64, y: u64) -> f32 {
+    let flat = overlap(x, q.x0, q.x1) * overlap(y, q.y0, q.y1)
+    if q.r < 0.5 || flat <= 0.0 { return flat }
+    let px = x.to_f32() + 0.5
+    let py = y.to_f32() + 0.5
+    let dx = std.f32.max(q.x0 + q.r - px, px - q.x1 + q.r)
+    let dy = std.f32.max(q.y0 + q.r - py, py - q.y1 + q.r)
+    if dx <= 0.0 || dy <= 0.0 { return flat }
+    std.f32.min(flat, std.f32.clamp(q.r + 0.5 - std.f32.sqrt(dx * dx + dy * dy), 0.0, 1.0))
+}
+
+/// Pixel index for a coordinate, limited to `0..=hi`.
+@inline(always)
+priv fn clip(v: f32, hi: u64) -> u64 { std.num.min(std.f32.max(v, 0.0).to_u64(), hi) }
+
+/// Pixel index for a coordinate, limited to `lo..=hi`.
+@inline(always)
+priv fn clip_in(v: f32, lo: u64, hi: u64) -> u64 { std.num.max(clip(v, hi), lo) }
+
+/// The pixels of row `y`, out of `0..width`, whose coverage depends only on the row.
+@inline
+priv fn RRect.flat_span(q: RRect, y: u64, width: u64) -> (u64, u64) {
+    let py = y.to_f32() + 0.5
+    let corner = q.r >= 0.5 && (py < q.y0 + q.r || py > q.y1 - q.r)
+    let by = if corner { q.r } else { 0.0f32 }
+    (clip(std.f32.ceil(q.x0 + by), width), clip(std.f32.floor(q.x1 - by), width))
+}
+
+/// `flat_span` within columns `xa..xb`; empty at `xb` when there is none.
+priv fn flat_span_in(q: RRect, y: u64, width: u64, xa: u64, xb: u64) -> (u64, u64) {
+    let (a, b) = q.flat_span(y, width)
+    a = std.num.max(a, xa)
+    b = std.num.min(b, xb)
+    if b <= a { (xb, xb) } else { (a, b) }
+}
+
+priv fn fill_rrect(mut c: Canvas, k: PixelClip, q: RRect, color: u32) {
+    let src = premul(color)
+    if (src >> 24u32) == 0u32 || q.is_empty() { return }
+    let width = c.width.to_u64()
+    let xa = clip_in(std.f32.floor(q.x0), k.x0, k.x1)
+    let xb = clip_in(std.f32.ceil(q.x1), k.x0, k.x1)
+    for y in clip_in(std.f32.floor(q.y0), k.y0, k.y1)..clip_in(std.f32.ceil(q.y1), k.y0, k.y1) {
+        let row = y * width
+        let (a, b) = flat_span_in(q, y, width, xa, xb)
+        for x in xa..a { blend_px(mut c.pixels, (row + x) * 4u64, src, cov8(rrect_cov(q, x, y))) }
+        if b > a {
+            blend_span(mut c.pixels, (row + a) * 4u64, b - a, scale32(src, cov8(overlap(y, q.y0, q.y1))))
+        }
+        for x in b..xb { blend_px(mut c.pixels, (row + x) * 4u64, src, cov8(rrect_cov(q, x, y))) }
+    }
+}
+
+/// A border of width `bw` drawn inside the edge of `q`, as CSS borders are.
+priv fn stroke_rrect(mut c: Canvas, k: PixelClip, q: RRect, bw: f32, color: u32) {
+    let src = premul(color)
+    if (src >> 24u32) == 0u32 || q.is_empty() || !(bw > 0.0) { return }
+    let hole = q.inset(bw)
+    if hole.is_empty() { fill_rrect(mut c, k, q, color); return }
+    let width = c.width.to_u64()
+    let xa = clip_in(std.f32.floor(q.x0), k.x0, k.x1)
+    let xb = clip_in(std.f32.ceil(q.x1), k.x0, k.x1)
+    for y in clip_in(std.f32.floor(q.y0), k.y0, k.y1)..clip_in(std.f32.ceil(q.y1), k.y0, k.y1) {
+        let row = y * width
+        let (a, b) = q.flat_span(y, width)
+        let (ha, hb) = hole.flat_span(y, width)
+        a = std.num.max(std.num.max(a, ha), xa)
+        b = std.num.min(std.num.min(b, hb), xb)
+        if b <= a { a = xb; b = xb }
+        for x in xa..a { blend_px(mut c.pixels, (row + x) * 4u64, src, cov8(ring_cov(q, hole, x, y))) }
+        if b > a {
+            let v = cov8(overlap(y, q.y0, q.y1) - overlap(y, hole.y0, hole.y1))
+            if v != 0u32 { blend_span(mut c.pixels, (row + a) * 4u64, b - a, scale32(src, v)) }
+        }
+        for x in b..xb { blend_px(mut c.pixels, (row + x) * 4u64, src, cov8(ring_cov(q, hole, x, y))) }
+    }
+}
+
+@inline
+priv fn ring_cov(q: RRect, hole: RRect, x: u64, y: u64) -> f32 { std.f32.max(rrect_cov(q, x, y) - rrect_cov(hole, x, y), 0.0) }
+
+// ---------------------------------------------------------------------------------------------
+// Linear gradients
+// ---------------------------------------------------------------------------------------------
+
+/// Premultiplied channel values `base + slope * t` for `from <= t < to`.
+@derive(Copy)
+priv struct GradSeg { from: f32, to: f32, base: [f32; 4], slope: [f32; 4] }
+
+/// `t` at the centre of pixel (0, 0) and its steps.
+@derive(Copy)
+priv struct GradLine { t0: f32, dx: f32, dy: f32 }
+
+/// Premultiplied channels in 0..=255, not rounded yet.
+priv fn premul_f32(color: u32) -> [f32; 4] {
+    let a = (color & 255u32).to_f32()
+    let k = a / 255.0
+    [(color >> 24u32).to_f32() * k, ((color >> 16u32) & 255u32).to_f32() * k, ((color >> 8u32) & 255u32).to_f32() * k, a]
+}
+
+/// Splits the gradient into linear pieces that cover every `t`. Positions never go backwards.
+priv fn build_segments(mut segs: Vec<GradSeg>, stops: [GradStop]) {
+    segs.clear()
+    let zero = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let prev = premul_f32(stops[0].color)
+    let pos = stops[0].pos
+    segs.push(GradSeg { from: std.f32.NEG_INFINITY, to: pos, base: prev, slope: zero })
+    for i in 1u64..stops.len() {
+        let next = premul_f32(stops[i].color)
+        let end = std.f32.max(stops[i].pos, pos)
+        if end > pos {
+            let base = zero
+            let slope = zero
+            for k in 0u64..4u64 {
+                slope[k] = (next[k] - prev[k]) / (end - pos)
+                base[k] = prev[k] - slope[k] * pos
+            }
+            segs.push(GradSeg { from: pos, to: end, base, slope })
+        }
+        prev = next
+        pos = end
+    }
+    segs.push(GradSeg { from: pos, to: std.f32.INFINITY, base: prev, slope: zero })
+}
+
+@inline(always) @overflow(wrap)
+priv fn seg_pixel(s: GradSeg, t: f32) -> u32 {
+    let r = (s.base[0] + s.slope[0] * t + 0.5).to_u32()
+    let g = (s.base[1] + s.slope[1] * t + 0.5).to_u32()
+    let b = (s.base[2] + s.slope[2] * t + 0.5).to_u32()
+    let a = (s.base[3] + s.slope[3] * t + 0.5).to_u32()
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+/// Writes gradient pixels `x..x + n` of row `y` to `out[at..]`.
+priv fn gradient_row(segs: [GradSeg], g: GradLine, x: u64, y: u64, n: u64, mut out: [u8], at: u64) {
+    if n == 0u64 { return }
+    let t0 = g.t0 + g.dy * y.to_f32() + g.dx * x.to_f32()
+    if std.f32.abs(g.dx) * n.to_f32() < 0.00001 {
+        for s in segs {
+            if t0 < s.to { fill_span(mut out, at, n, seg_pixel(s, t0)); return }
+        }
+        return
+    }
+    for s in segs {
+        // Neighbours share a boundary value, so the pieces tile the row without gaps.
+        let p = clip(std.f32.ceil((s.from - t0) / g.dx), n)
+        let q = clip(std.f32.ceil((s.to - t0) / g.dx), n)
+        let a = std.num.min(p, q)
+        let b = std.num.max(p, q)
+        if a < b { segment_span(s, t0, g.dx, a, b, mut out, at) }
+    }
+}
+
+@overflow(wrap)
+priv fn segment_span(s: GradSeg, t0: f32, dx: f32, a: u64, b: u64, mut out: [u8], at: u64) {
+    let first = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+    let br = std.simd.f32x4.splat(s.base[0] + s.slope[0] * t0 + 0.5)
+    let bg = std.simd.f32x4.splat(s.base[1] + s.slope[1] * t0 + 0.5)
+    let bb = std.simd.f32x4.splat(s.base[2] + s.slope[2] * t0 + 0.5)
+    let ba = std.simd.f32x4.splat(s.base[3] + s.slope[3] * t0 + 0.5)
+    let sr = std.simd.f32x4.splat(s.slope[0] * dx)
+    let sg = std.simd.f32x4.splat(s.slope[1] * dx)
+    let sb = std.simd.f32x4.splat(s.slope[2] * dx)
+    let sa = std.simd.f32x4.splat(s.slope[3] * dx)
+    let e8 = std.simd.u32x4.splat(8u32)
+    let e16 = std.simd.u32x4.splat(16u32)
+    let e24 = std.simd.u32x4.splat(24u32)
+    let i = a
+    while i + 4u64 <= b {
+        let f = std.simd.f32x4.splat(i.to_f32()) + first
+        let r = std.simd.f32x4.to_u32(std.simd.f32x4.fma(sr, f, br))
+        let g = std.simd.f32x4.to_u32(std.simd.f32x4.fma(sg, f, bg))
+        let l = std.simd.f32x4.to_u32(std.simd.f32x4.fma(sb, f, bb))
+        let o = std.simd.f32x4.to_u32(std.simd.f32x4.fma(sa, f, ba))
+        std.simd.u32x4.store(r | (g << e8) | (l << e16) | (o << e24), mut out, at + i * 4u64)
+        i = i + 4u64
+    }
+    while i < b {
+        std.bytes.store_u32_le_slice(mut out, at + i * 4u64, seg_pixel(s, t0 + dx * i.to_f32()))
+        i = i + 1u64
+    }
+}
+
+priv fn fill_gradient(mut r: Rasterizer, mut c: Canvas, k: PixelClip, q: RRect, angle_deg: f32, stops: [GradStop]) {
+    if stops.len() == 0u64 || q.is_empty() { return }
+    let w = q.x1 - q.x0
+    let h = q.y1 - q.y0
+    let (sin, cos) = std.f32.sin_cos(angle_deg * (std.f32.PI / 180.0))
+    // CSS: the line through the centre is long enough for the corners to get the end colours.
+    let len = std.f32.abs(w * sin) + std.f32.abs(h * cos)
+    let dx = sin / len
+    let dy = 0.0 - cos / len
+    let t0 = 0.5 + (0.5 - q.x0 - w * 0.5) * dx + (0.5 - q.y0 - h * 0.5) * dy
+    let g = GradLine { t0, dx, dy }
+    build_segments(mut r.segs, stops)
+    let opaque = true
+    for s in stops { if (s.color & 255u32) != 255u32 { opaque = false } }
+
+    let width = c.width.to_u64()
+    if r.row.len() < width * 4u64 { r.row = Vec.filled<u8>(width * 4u64, 0u8) }
+    let xa = clip_in(std.f32.floor(q.x0), k.x0, k.x1)
+    let xb = clip_in(std.f32.ceil(q.x1), k.x0, k.x1)
+    for y in clip_in(std.f32.floor(q.y0), k.y0, k.y1)..clip_in(std.f32.ceil(q.y1), k.y0, k.y1) {
+        let row = y * width
+        let (a, b) = flat_span_in(q, y, width, xa, xb)
+        gradient_row(r.segs, g, xa, y, a - xa, mut r.row, 0u64)
+        for x in xa..a {
+            blend_px(mut c.pixels, (row + x) * 4u64, std.bytes.load_u32_le(r.row, (x - xa) * 4u64), cov8(rrect_cov(q, x, y)))
+        }
+        if b > a {
+            let v = cov8(overlap(y, q.y0, q.y1))
+            if opaque && v == 255u32 {
+                gradient_row(r.segs, g, a, y, b - a, mut c.pixels, (row + a) * 4u64)
+            } else {
+                gradient_row(r.segs, g, a, y, b - a, mut r.row, 0u64)
+                blend_pixels(mut c.pixels, (row + a) * 4u64, r.row, 0u64, b - a, v)
+            }
+        }
+        gradient_row(r.segs, g, b, y, xb - b, mut r.row, 0u64)
+        for x in b..xb {
+            blend_px(mut c.pixels, (row + x) * 4u64, std.bytes.load_u32_le(r.row, (x - b) * 4u64), cov8(rrect_cov(q, x, y)))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Box shadows
+// ---------------------------------------------------------------------------------------------
+
+/// Blurred coverage of a rounded rectangle whose straight middle is cut down to one row and one
+/// column, to be stretched back when drawn. The key is what the content depends on.
+priv struct ShadowMask {
+    w: f32, h: f32, r: f32, fx: f32, fy: f32, box: u64,
+    width: u64, height: u64,
+    data: Vec<u8>,
+}
+
+priv const MAX_SHADOWS: u64 = 32u64
+
+/// Width of the box whose three passes stand in for a Gaussian of sigma `blur / 2` (the
+/// approximation from the SVG and CSS filter specs).
+priv fn blur_box(blur: f32) -> u64 {
+    (std.f32.clamp(blur, 0.0, 2000.0) * 0.5 * 1.8799712 + 0.5).to_u64()
+}
+
+/// The box a shadow is cast from. Spread grows the corners too, but sharp ones stay sharp.
+priv fn shadow_shape(x: f32, y: f32, w: f32, h: f32, radius: f32, spread: f32) -> RRect {
+    let r = if radius > 0.0 { std.f32.max(radius + spread, 0.0) } else { 0.0f32 }
+    rrect(x - spread, y - spread, w + 2.0 * spread, h + 2.0 * spread, r)
+}
+
+priv fn box_shadow(mut r: Rasterizer, mut c: Canvas, k: PixelClip, q: RRect, blur: f32, color: u32, hole: RRect) {
+    let src = premul(color)
+    if (src >> 24u32) == 0u32 || q.is_empty() { return }
+    let box = blur_box(blur)
+    let pad = if box > 1u64 { box * 3u64 / 2u64 + 1u64 } else { 0u64 }
+    let left = std.f32.floor(q.x0)
+    let top = std.f32.floor(q.y0)
+    let fx = q.x0 - left
+    let fy = q.y0 - top
+    // Blurred edges hide a sixteenth of a pixel, and coarser phases let moving boxes hit the cache.
+    if box > 4u64 {
+        fx = std.f32.floor(fx * 8.0 + 0.5) / 8.0
+        fy = std.f32.floor(fy * 8.0 + 0.5) / 8.0
+    }
+    let w = q.x1 - q.x0
+    let h = q.y1 - q.y0
+    if w > 100000.0 || h > 100000.0 { return }
+    let full_w = std.f32.ceil(fx + w).to_u64() + 2u64 * pad
+    let full_h = std.f32.ceil(fy + h).to_u64() + 2u64 * pad
+    // Past `keep` pixels from either end the blur sees nothing but the straight middle.
+    let keep = 2u64 * pad + std.f32.ceil(q.r).to_u64() + 2u64
+    let cut_w = if full_w > 2u64 * keep + 1u64 { full_w - 2u64 * keep - 1u64 } else { 0u64 }
+    let cut_h = if full_h > 2u64 * keep + 1u64 { full_h - 2u64 * keep - 1u64 } else { 0u64 }
+    let mw = full_w - cut_w
+    let shape = rrect(fx + pad.to_f32(), fy + pad.to_f32(), w - cut_w.to_f32(), h - cut_h.to_f32(), q.r)
+    let slot = shadow_mask(mut r, shape, box, mw, full_h - cut_h)
+
+    let width = c.width.to_u64()
+    if r.mask.len() < width { r.mask = Vec.filled<u8>(width, 0u8) }
+    let x0 = left - pad.to_f32()
+    let y0 = top - pad.to_f32()
+    let xa = clip_in(x0, k.x0, k.x1)
+    let xb = clip_in(x0 + full_w.to_f32(), k.x0, k.x1)
+    if xb <= xa { return }
+    let m: [u8] = r.shadows[slot].data
+    for y in clip_in(y0, k.y0, k.y1)..clip_in(y0 + full_h.to_f32(), k.y0, k.y1) {
+        let my = (y.to_f32() - y0).to_u64()
+        if my > keep { my = std.num.max(my, keep + cut_h) - cut_h }
+        shadow_row(m[my * mw..(my + 1u64) * mw], keep, cut_w, (xa.to_f32() - x0).to_u64(), mut r.mask[0..xb - xa])
+        // Leave out the box itself.
+        let (a, b) = (xb, xb)
+        if overlap(y, hole.y0, hole.y1) > 0.0 && !hole.is_empty() {
+            let ha = clip(std.f32.floor(hole.x0), width)
+            let hb = clip(std.f32.ceil(hole.x1), width)
+            let (fa, fb) = hole.flat_span(y, width)
+            if overlap(y, hole.y0, hole.y1) >= 1.0 && fb > fa {
+                a = std.num.clamp(fa, xa, xb)
+                b = std.num.clamp(fb, a, xb)
+            }
+            for x in std.num.max(ha, xa)..std.num.min(hb, a) { carve(mut r.mask, x - xa, rrect_cov(hole, x, y)) }
+            for x in std.num.max(b, xa)..std.num.min(hb, xb) { carve(mut r.mask, x - xa, rrect_cov(hole, x, y)) }
+        }
+        let row = y * width
+        blend_mask(mut c.pixels, (row + xa) * 4u64, src, r.mask[0..a - xa])
+        blend_mask(mut c.pixels, (row + b) * 4u64, src, r.mask[b - xa..xb - xa])
+    }
+}
+
+@inline
+priv fn carve(mut mask: [u8], at: u64, cov: f32) {
+    mask[at] = (mask[at].to_f32() * (1.0 - cov) + 0.5).to_u8()
+}
+
+/// Fills `out` with row coverage from column `from` on, repeating column `keep` `cut` more times.
+priv fn shadow_row(m: [u8], keep: u64, cut: u64, from: u64, mut out: [u8]) {
+    let n = out.len()
+    let i = 0u64
+    let head = std.num.min(m.len(), keep)
+    if from < head {
+        i = std.num.min(head - from, n)
+        let _ = std.slice.copy_bytes(mut out[0..i], m[from..from + i])
+    }
+    let mid_end = keep + cut
+    if keep < m.len() && from + i < mid_end {
+        let k = std.num.min(mid_end - from - i, n - i)
+        std.slice.fill<u8>(mut out[i..i + k], m[keep])
+        i = i + k
+    }
+    if i < n {
+        let s = from + i - cut
+        let _ = std.slice.copy_bytes(mut out[i..n], m[s..s + n - i])
+    }
+}
+
+/// Index in `r.shadows` of the blurred mask for `q`, computed if it isn't there.
+priv fn shadow_mask(mut r: Rasterizer, q: RRect, box: u64, width: u64, height: u64) -> u64 {
+    let w = q.x1 - q.x0
+    let h = q.y1 - q.y0
+    for i in 0u64..r.shadows.len() {
+        let s = r.shadows[i]
+        if s.box == box && s.width == width && s.height == height && s.w == w && s.h == h && s.r == q.r && s.fx == q.x0 && s.fy == q.y0 {
+            return i
+        }
+    }
+    let n = width * height
+    if r.blur_a.len() < n { r.blur_a = Vec.filled<f32>(n, 0.0) }
+    if r.blur_b.len() < n { r.blur_b = Vec.filled<f32>(n, 0.0) }
+    for y in 0u64..height {
+        for x in 0u64..width { r.blur_a[y * width + x] = rrect_cov(q, x, y) }
+    }
+    if box > 1u64 {
+        blur_columns(mut r.blur_a, mut r.blur_b, mut r.blur_sum, width, height, box)
+        transpose(r.blur_a, mut r.blur_b, width, height)
+        blur_columns(mut r.blur_b, mut r.blur_a, mut r.blur_sum, height, width, box)
+        transpose(r.blur_b, mut r.blur_a, height, width)
+    }
+    let slot = r.shadows.len()
+    if slot < MAX_SHADOWS {
+        r.shadows.push(ShadowMask { w, h, r: q.r, fx: q.x0, fy: q.y0, box, width, height, data: Vec.with_capacity<u8>(n) })
+    } else {
+        slot = r.next_shadow
+        r.next_shadow = (slot + 1u64) % MAX_SHADOWS
+        let data = std.mem.take(mut r.shadows[slot].data)
+        data.clear()
+        r.shadows[slot] = ShadowMask { w, h, r: q.r, fx: q.x0, fy: q.y0, box, width, height, data: move data }
+    }
+    for i in 0u64..n { r.shadows[slot].data.push(cov8(r.blur_a[i]).to_u8()) }
+    slot
+}
+
+priv fn transpose(src: [f32], mut dst: [f32], w: u64, h: u64) {
+    for y in 0u64..h {
+        for x in 0u64..w { dst[x * h + y] = src[y * w + x] }
+    }
+}
+
+/// Three box passes down every column of `a`, which also gets the result; `b` is scratch.
+priv fn blur_columns(mut a: [f32], mut b: Vec<f32>, mut sum: Vec<f32>, w: u64, h: u64, box: u64) {
+    let half = box / 2u64
+    if box % 2u64 == 1u64 {
+        box_columns(a, mut b, mut sum, w, h, box, half)
+        box_columns(b, mut a, mut sum, w, h, box, half)
+        box_columns(a, mut b, mut sum, w, h, box, half)
+    } else {
+        // Even boxes lean half a pixel one way, then the other; the odd third pass is centred.
+        box_columns(a, mut b, mut sum, w, h, box, half)
+        box_columns(b, mut a, mut sum, w, h, box, half - 1u64)
+        box_columns(a, mut b, mut sum, w, h, box + 1u64, half)
+    }
+    let _ = std.slice.copy_from<f32>(mut a[0..w * h], b[0..w * h])
+}
+
+/// `dst[y] = mean of src[y - before .. y - before + box]`, zero outside, for whole rows at a time.
+@overflow(wrap)
+priv fn box_columns(src: [f32], mut dst: [f32], mut sum: Vec<f32>, w: u64, h: u64, box: u64, before: u64) {
+    sum.clear()
+    for _ in 0u64..w { sum.push(0.0) }
+    let ahead = box - before
+    for y in 0u64..std.num.min(ahead - 1u64, h) { add_row(mut sum, src[y * w..(y + 1u64) * w], 1.0) }
+    let k = 1.0 / box.to_f32()
+    let kv = std.simd.f32x4.splat(k)
+    for y in 0u64..h {
+        let enter = y + ahead - 1u64
+        if enter < h { add_row(mut sum, src[enter * w..(enter + 1u64) * w], 1.0) }
+        let out = y * w
+        let i = 0u64
+        while i + 4u64 <= w {
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, i) * kv, mut dst, out + i)
+            i = i + 4u64
+        }
+        while i < w { dst[out + i] = sum[i] * k; i = i + 1u64 }
+        if y >= before { add_row(mut sum, src[(y - before) * w..(y - before + 1u64) * w], -1.0) }
+    }
+}
+
+@overflow(wrap)
+priv fn add_row(mut sum: [f32], row: [f32], sign: f32) {
+    let s = std.simd.f32x4.splat(sign)
+    let n = row.len()
+    let i = 0u64
+    while i + 4u64 <= n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, i) + std.simd.f32x4.load_slice(row, i) * s, mut sum, i)
+        i = i + 4u64
+    }
+    while i < n { sum[i] = sum[i] + row[i] * sign; i = i + 1u64 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+
+/// Draws one line, or the outlines of its letters when `stroke` is above 0; see `place_run`.
+priv fn draw_text(mut atlas: FontAtlas, mut c: Canvas, k: PixelClip, x: f32, y: f32, size: f32, spacing: f32, face: u64, stroke: f32, color: u32, text: str) {
+    let src = premul(color)
+    if (src >> 24u32) == 0u32 { return }
+    let light = (color >> 24u32) * 299u32 + ((color >> 16u32) & 255u32) * 587u32 + ((color >> 8u32) & 255u32) * 114u32 > 127500u32
+    place_run(mut atlas, x, y, size, spacing, face, stroke, light, text)
+    for p in atlas.placed { draw_glyph(mut c, k, atlas.coverage, p, src) }
+}
+
+priv fn draw_glyph(mut c: Canvas, k: PixelClip, coverage: [u8], p: PlacedGlyph, src: u32) {
+    let w = p.g.w.to_i64()
+    let x0 = std.num.max(p.x, k.x0.to_i64())
+    let x1 = std.num.min(p.x + w, k.x1.to_i64())
+    let y0 = std.num.max(p.y, k.y0.to_i64())
+    let y1 = std.num.min(p.y + p.g.h.to_i64(), k.y1.to_i64())
+    if x1 <= x0 { return }
+    let n = (x1 - x0).to_u64()
+    let j = y0
+    while j < y1 {
+        let from = p.g.at + ((j - p.y) * w + x0 - p.x).to_u64()
+        blend_mask(mut c.pixels, (j * c.width.to_i64() + x0).to_u64() * 4u64, src, coverage[from..from + n])
+        j = j + 1i64
+    }
+}

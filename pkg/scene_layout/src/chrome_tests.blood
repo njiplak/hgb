@@ -1,0 +1,163 @@
+namespace scene_layout
+
+// Border boxes and text lines measured in headless Chrome 159 for the scenes built in
+// `layout_tests.blood` (Inter, `line-height: 1.2` where unset). `top` is the
+// baseline minus the ascent rounded to whole pixels.
+
+fn chrome_hello() -> Seen {
+    Seen {
+        rects: [
+            [160.000, 530.000, 500.000, 340.000],
+            [206.000, 576.000, 88.000, 88.000],
+            [710.000, 530.000, 500.000, 340.000],
+            [756.000, 576.000, 88.000, 88.000],
+            [1260.000, 530.000, 500.000, 340.000],
+            [1306.000, 576.000, 88.000, 88.000],
+        ],
+        texts: [
+            SeenText { x: 160.000, top: 161.000, w: 968.656, text: "Hello, Motion" },
+            SeenText { x: 160.000, top: 347.797, w: 943.469, text: "Every pixel is a function of the frame number." },
+            SeenText { x: 206.000, top: 703.000, w: 272.141, text: "Interpolate" },
+            SeenText { x: 206.000, top: 775.391, w: 326.266, text: "Map frames to values" },
+            SeenText { x: 756.000, top: 703.000, w: 165.203, text: "Spring" },
+            SeenText { x: 756.000, top: 775.391, w: 333.531, text: "Physics-based easing" },
+            SeenText { x: 1306.000, top: 703.000, w: 252.469, text: "Sequence" },
+            SeenText { x: 1306.000, top: 775.391, w: 283.938, text: "Shift time per layer" },
+        ],
+    }
+}
+
+fn chrome_s1() -> Seen {
+    Seen {
+        rects: [
+            [0.000, 0.000, 1920.000, 900.000],
+            [0.000, 1070.000, 639.984, 10.000],
+        ],
+        texts: [
+            SeenText { x: 140.000, top: 171.406, w: 111.094, text: "Layout" },
+            SeenText { x: 140.000, top: 222.203, w: 1545.938, text: "Long text has to wrap the same way" },
+            SeenText { x: 140.000, top: 323.391, w: 461.797, text: "every time" },
+            SeenText { x: 140.000, top: 481.578, w: 1297.125, text: "This paragraph is wide enough to break across several lines. Line" },
+            SeenText { x: 140.000, top: 544.578, w: 1266.984, text: "breaks depend on glyph advances, kerning and the width of the" },
+            SeenText { x: 140.000, top: 607.578, w: 1305.188, text: "container, so a single wrong measurement moves every word that" },
+            SeenText { x: 140.000, top: 670.578, w: 188.641, text: "follows it." },
+            SeenText { x: 414.781, top: 955.203, w: 150.094, text: "Words" },
+            SeenText { x: 580.875, top: 955.203, w: 162.938, text: "appear" },
+            SeenText { x: 759.813, top: 955.203, w: 86.984, text: "one" },
+            SeenText { x: 862.797, top: 955.203, w: 44.516, text: "at" },
+            SeenText { x: 923.313, top: 955.203, w: 27.563, text: "a" },
+            SeenText { x: 966.875, top: 955.203, w: 101.109, text: "time" },
+            SeenText { x: 1083.984, top: 955.203, w: 86.891, text: "and" },
+            SeenText { x: 1186.875, top: 955.203, w: 104.188, text: "then" },
+            SeenText { x: 1307.063, top: 955.203, w: 101.141, text: "hold" },
+            SeenText { x: 1424.203, top: 955.203, w: 81.000, text: "still" },
+        ],
+    }
+}
+
+fn chrome_s2() -> Seen {
+    Seen {
+        rects: [
+            [0.000, 0.000, 1920.000, 900.000],
+            [140.000, 354.594, 520.000, 392.797],
+            [700.000, 354.594, 520.000, 392.797],
+            [1260.000, 354.594, 520.000, 392.797],
+            [0.000, 1070.000, 639.984, 10.000],
+        ],
+        texts: [
+            SeenText { x: 140.000, top: 151.609, w: 128.172, text: "Flexbox" },
+            SeenText { x: 140.000, top: 202.406, w: 1260.359, text: "Three columns share the row" },
+            SeenText { x: 182.000, top: 395.594, w: 112.516, text: "Grow" },
+            SeenText { x: 182.000, top: 469.391, w: 422.234, text: "Each column takes an equal" },
+            SeenText { x: 182.000, top: 517.391, w: 337.563, text: "part of the free space." },
+            SeenText { x: 742.000, top: 395.594, w: 154.344, text: "Stretch" },
+            SeenText { x: 742.000, top: 469.391, w: 392.125, text: "Cards match the height of" },
+            SeenText { x: 742.000, top: 517.391, w: 395.750, text: "the tallest one, even when" },
+            SeenText { x: 742.000, top: 565.391, w: 333.000, text: "their own text is much" },
+            SeenText { x: 742.000, top: 613.391, w: 416.516, text: "shorter than the text beside" },
+            SeenText { x: 742.000, top: 661.391, w: 85.297, text: "them." },
+            SeenText { x: 1302.000, top: 395.594, w: 85.688, text: "Gap" },
+            SeenText { x: 1302.000, top: 469.391, w: 369.641, text: "Spacing comes from the" },
+            SeenText { x: 1302.000, top: 517.391, w: 149.547, text: "container." },
+            SeenText { x: 327.891, top: 955.203, w: 128.531, text: "Equal" },
+            SeenText { x: 472.422, top: 955.203, w: 171.609, text: "widths," },
+            SeenText { x: 660.031, top: 955.203, w: 127.859, text: "equal" },
+            SeenText { x: 803.891, top: 955.203, w: 187.969, text: "heights," },
+            SeenText { x: 1007.859, top: 955.203, w: 197.797, text: "different" },
+            SeenText { x: 1221.656, top: 955.203, w: 201.688, text: "amounts" },
+            SeenText { x: 1439.344, top: 955.203, w: 47.891, text: "of" },
+            SeenText { x: 1503.234, top: 955.203, w: 88.875, text: "text" },
+        ],
+    }
+}
+
+fn chrome_s3() -> Seen {
+    Seen {
+        rects: [
+            [0.000, 0.000, 1920.000, 900.000],
+            [1000.000, 472.391, 289.203, 72.797],
+            [1309.203, 472.391, 337.594, 72.797],
+            [1000.000, 565.188, 253.969, 72.797],
+            [1273.969, 565.188, 297.219, 72.797],
+            [1000.000, 657.984, 273.281, 72.797],
+            [1293.281, 657.984, 291.156, 72.797],
+            [0.000, 1070.000, 639.984, 10.000],
+        ],
+        texts: [
+            SeenText { x: 140.000, top: 168.219, w: 166.484, text: "Repetition" },
+            SeenText { x: 140.000, top: 219.016, w: 1453.031, text: "Most frames in a slideshow never" },
+            SeenText { x: 140.000, top: 320.203, w: 325.063, text: "change" },
+            SeenText { x: 140.000, top: 513.078, w: 763.063, text: "Once the entrance and the caption are" },
+            SeenText { x: 140.000, top: 576.078, w: 690.500, text: "finished, the picture stays identical" },
+            SeenText { x: 140.000, top: 639.078, w: 372.906, text: "until the next slide." },
+            SeenText { x: 1032.000, top: 487.391, w: 225.203, text: "wrapped tags" },
+            SeenText { x: 1341.203, top: 487.391, w: 273.594, text: "rounded corners" },
+            SeenText { x: 1032.000, top: 580.188, w: 189.969, text: "static holds" },
+            SeenText { x: 1305.969, top: 580.188, w: 233.219, text: "word captions" },
+            SeenText { x: 1032.000, top: 672.984, w: 209.281, text: "progress bar" },
+            SeenText { x: 1325.281, top: 672.984, w: 227.156, text: "bundled fonts" },
+            SeenText { x: 357.563, top: 955.203, w: 34.922, text: "A" },
+            SeenText { x: 408.484, top: 955.203, w: 199.531, text: "renderer" },
+            SeenText { x: 624.016, top: 955.203, w: 85.359, text: "can" },
+            SeenText { x: 725.375, top: 955.203, w: 96.219, text: "skip" },
+            SeenText { x: 837.594, top: 955.203, w: 115.922, text: "work" },
+            SeenText { x: 969.516, top: 955.203, w: 127.438, text: "when" },
+            SeenText { x: 1112.953, top: 955.203, w: 176.984, text: "nothing" },
+            SeenText { x: 1305.938, top: 955.203, w: 83.328, text: "has" },
+            SeenText { x: 1405.266, top: 955.203, w: 157.172, text: "moved" },
+        ],
+    }
+}
+
+fn chrome_misc() -> Seen {
+    Seen {
+        rects: [
+            [100.000, 70.000, 600.000, 24.000],
+            [100.000, 144.000, 600.000, 10.000],
+            [100.000, 144.000, 600.000, 10.000],
+            [100.000, 154.000, 600.000, 115.000],
+            [145.141, 186.000, 93.391, 80.000],
+            [286.719, 154.000, 20.000, 90.000],
+            [100.000, 269.000, 211.422, 20.000],
+            [321.422, 269.000, 218.578, 20.000],
+            [550.000, 269.000, 50.000, 20.000],
+            [100.000, 289.000, 60.000, 20.000],
+            [160.000, 289.000, 274.750, 20.000],
+            [434.750, 289.000, 165.250, 20.000],
+            [100.000, 309.000, 100.000, 85.000],
+            [280.000, 309.000, 120.000, 85.000],
+            [100.000, 404.000, 140.000, 20.000],
+            [100.000, 509.000, 600.000, 100.000],
+            [380.000, 549.000, 40.000, 20.000],
+            [621.938, 576.813, 68.063, 27.188],
+        ],
+        texts: [
+            SeenText { x: 100.000, top: 70.000, w: 51.391, text: "alpha" },
+            SeenText { x: 100.000, top: 215.000, w: 42.141, text: "aa" },
+            SeenText { x: 155.141, top: 196.000, w: 73.391, text: "big" },
+            SeenText { x: 241.531, top: 215.000, w: 45.188, text: "bb" },
+            SeenText { x: 434.750, top: 288.000, w: 165.250, text: "unbreakablewordhere" },
+            SeenText { x: 625.938, top: 579.813, w: 60.063, text: "abs text" },
+        ],
+    }
+}

@@ -1,0 +1,250 @@
+namespace raster
+
+/// One colour stop. `pos` is in `0..=1`; `color` is packed `(R << 24) | (G << 16) | (B << 8) | A`.
+@derive(Copy)
+pub struct GradStop { pub pos: f32, pub color: u32 }
+
+/// Draw commands in painter's order: the first seven are docs/CONTRACT.md section 3, the rest
+/// docs/MOTION_CANVAS_CONTRACT.md section 2. Colours are packed RGBA; alpha 0 means none.
+pub enum DrawCmd {
+    PushLayer { opacity: f32, has_transform: bool, cx: f32, cy: f32, m00: f32, m01: f32, m10: f32, m11: f32, tx: f32, ty: f32 },
+    PopLayer,
+    BoxShadow { x: f32, y: f32, w: f32, h: f32, radius: f32, dx: f32, dy: f32, blur: f32, spread: f32, color: u32 },
+    FillRect { x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32 },
+    FillLinearGradient { x: f32, y: f32, w: f32, h: f32, radius: f32, angle_deg: f32, stops: Vec<GradStop> },
+    StrokeRect { x: f32, y: f32, w: f32, h: f32, radius: f32, border_width: f32, color: u32 },
+    TextRun { x: f32, y_baseline: f32, font_size: f32, font_weight: u16, color: u32, text: str },
+    /// `font_family` 0 = sans, 1 = mono, 2 = math; `font_style` 1 = italic. The stroke is centred on
+    /// the outlines, with round joins. The shadow is cast by fill and stroke together.
+    TextRunEx {
+        x: f32, y_baseline: f32, font_size: f32, letter_spacing: f32,
+        font_family: u8, font_style: u8, font_weight: u16,
+        color: u32, stroke_color: u32, stroke_width: f32, stroke_first: bool,
+        shadow_blur: f32, shadow_dx: f32, shadow_dy: f32, shadow_color: u32,
+        text: str,
+    },
+    /// Canvas2D's two-circle gradient in a rounded rectangle, or in the ellipse that fits the box.
+    FillRadialGradient {
+        x: f32, y: f32, w: f32, h: f32, radius: f32, is_circle: bool,
+        cx0: f32, cy0: f32, r0: f32, cx1: f32, cy1: f32, r1: f32,
+        stops: Vec<GradStop>,
+    },
+    /// Angles are clockwise from +x. A partial ellipse is a pie slice when `closed`, else a chord.
+    FillCircle {
+        cx: f32, cy: f32, rx: f32, ry: f32, start_angle_deg: f32, end_angle_deg: f32, closed: bool,
+        color: u32,
+        shadow_blur: f32, shadow_dx: f32, shadow_dy: f32, shadow_color: u32,
+    },
+    /// `line_cap` 0 = butt, 1 = round, 2 = square. A partial `closed` arc runs through the centre.
+    StrokeCircle {
+        cx: f32, cy: f32, rx: f32, ry: f32, start_angle_deg: f32, end_angle_deg: f32, closed: bool,
+        line_cap: u8, line_width: f32, color: u32, dashes: Vec<f32>,
+        shadow_blur: f32, shadow_dx: f32, shadow_dy: f32, shadow_color: u32,
+    },
+    /// `points` is `[x0, y0, x1, y1, ..]`; `flags` is made of `PATH_CLOSED` and friends; `line_join`
+    /// 0 = miter, 1 = round, 2 = bevel. An arrow's tip is the end point itself: the line is cut back
+    /// half an arrow here, so `points` must run all the way to the tip.
+    PathCmd {
+        flags: u8, line_cap: u8, line_join: u8,
+        fill_color: u32, stroke_color: u32, line_width: f32, arrow_size: f32,
+        shadow_blur: f32, shadow_dx: f32, shadow_dy: f32, shadow_color: u32,
+        dashes: Vec<f32>, points: Vec<f32>,
+    },
+    PushClipRect { x: f32, y: f32, w: f32, h: f32, radius: f32 },
+    PopClip,
+    /// Blurs everything up to `PopBlur` by a Gaussian of standard deviation `radius`, as CSS does.
+    PushBlur { radius: f32 },
+    PopBlur,
+}
+
+pub const PATH_CLOSED: u8 = 1u8
+pub const PATH_STROKE_FIRST: u8 = 2u8
+pub const PATH_START_ARROW: u8 = 4u8
+pub const PATH_END_ARROW: u8 = 8u8
+
+pub struct DrawList { pub cmds: Vec<DrawCmd> }
+
+pub fn DrawList.new() -> DrawList { DrawList { cmds: Vec.new<DrawCmd>() } }
+pub fn DrawList.push(mut l: DrawList, move c: DrawCmd) { l.cmds.push(move c) }
+/// Empties the list and keeps its capacity.
+pub fn DrawList.clear(mut l: DrawList) { l.cmds.clear() }
+
+/// Tightly packed RGBA8888. Colour is premultiplied by alpha, which for an opaque frame is the
+/// same as straight alpha, so a finished frame can go to the encoder as is.
+pub struct Canvas { pub width: u32, pub height: u32, pub pixels: Vec<u8> }
+
+pub fn Canvas.new(width: u32, height: u32) -> Canvas {
+    Canvas { width, height, pixels: Vec.filled<u8>(width.to_u64() * height.to_u64() * 4u64, 0u8) }
+}
+
+/// Sets every pixel to `color` (packed RGBA). Never allocates.
+pub fn Canvas.clear(mut c: Canvas, color: u32) {
+    let n = c.width.to_u64() * c.height.to_u64()
+    fill_span(mut c.pixels, 0u64, n, premul(color))
+}
+
+/// The pixel at `(x, y)` as packed RGBA.
+pub fn Canvas.pixel(c: Canvas, x: u32, y: u32) -> u32 {
+    let at = (y.to_u64() * c.width.to_u64() + x.to_u64()) * 4u64
+    swap32(std.bytes.load_u32_le(c.pixels, at))
+}
+
+/// Makes `c` a transparent `width` x `height` surface. Storage only ever grows, so `pixels` may be
+/// longer than the surface; only layer surfaces, which never leave the package, are reset.
+priv fn canvas_reset(mut c: Canvas, width: u32, height: u32) {
+    let n = width.to_u64() * height.to_u64()
+    c.width = width
+    c.height = height
+    if c.pixels.len() < n * 4u64 {
+        c.pixels = Vec.filled<u8>(n * 4u64, 0u8)
+    } else {
+        fill_span(mut c.pixels, 0u64, n, 0u32)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pixel kernels. Inside the kernels a pixel is a little-endian u32: r | g << 8 | b << 16 | a << 24.
+// ---------------------------------------------------------------------------------------------
+
+priv const LO: u32 = 0x00ff00ffu32
+priv const HALF: u32 = 0x00800080u32
+
+@inline(always) @overflow(wrap)
+priv fn swap32(c: u32) -> u32 {
+    (c >> 24u32) | ((c >> 8u32) & 0xff00u32) | ((c << 8u32) & 0xff0000u32) | (c << 24u32)
+}
+
+/// `c * a / 255`, rounded, on all four channels.
+@inline(always) @overflow(wrap)
+priv fn scale32(c: u32, a: u32) -> u32 {
+    let rb = (c & LO) * a + HALF
+    let ag = ((c >> 8u32) & LO) * a + HALF
+    let rb2 = ((rb + ((rb >> 8u32) & LO)) >> 8u32) & LO
+    let ag2 = (ag + ((ag >> 8u32) & LO)) & 0xff00ff00u32
+    rb2 | ag2
+}
+
+@inline(always) @overflow(wrap)
+priv fn scale32x4(c: simd<u32, 4>, a: simd<u32, 4>) -> simd<u32, 4> {
+    let lo = std.simd.u32x4.splat(LO)
+    let half = std.simd.u32x4.splat(HALF)
+    let e = std.simd.u32x4.splat(8u32)
+    let rb = (c & lo) * a + half
+    let ag = ((c >> e) & lo) * a + half
+    let rb2 = ((rb + ((rb >> e) & lo)) >> e) & lo
+    let ag2 = (ag + ((ag >> e) & lo)) & std.simd.u32x4.splat(0xff00ff00u32)
+    rb2 | ag2
+}
+
+/// Packed RGBA to a premultiplied kernel pixel.
+@inline(always) @overflow(wrap)
+priv fn premul(color: u32) -> u32 {
+    let a = color & 255u32
+    let c = swap32(color)
+    if a == 255u32 { c } else { scale32(c | 0xff000000u32, a) }
+}
+
+/// Premultiplied source over destination, for one pixel.
+@inline(always) @overflow(wrap)
+priv fn over32(d: u32, s: u32) -> u32 { s + scale32(d, 255u32 - (s >> 24u32)) }
+
+@inline(always) @overflow(wrap)
+priv fn blend_px(mut dst: [u8], at: u64, src: u32, cov: u32) {
+    if cov == 0u32 { return }
+    let s = if cov == 255u32 { src } else { scale32(src, cov) }
+    let v = if (s >> 24u32) == 255u32 { s } else { over32(std.bytes.load_u32_le(dst, at), s) }
+    std.bytes.store_u32_le_slice(mut dst, at, v)
+}
+
+/// Overwrites `n` pixels.
+@overflow(wrap)
+priv fn fill_span(mut dst: [u8], at: u64, n: u64, src: u32) {
+    let v = std.simd.u32x8.splat(src)
+    let i = 0u64
+    while i + 8u64 <= n {
+        std.simd.u32x8.store(v, mut dst, at + i * 4u64)
+        i = i + 8u64
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut dst, at + i * 4u64, src)
+        i = i + 1u64
+    }
+}
+
+/// Source-over of one premultiplied colour on `n` pixels.
+@overflow(wrap)
+priv fn blend_span(mut dst: [u8], at: u64, n: u64, src: u32) {
+    let a = src >> 24u32
+    if a == 255u32 { fill_span(mut dst, at, n, src); return }
+    if a == 0u32 { return }
+    let s = std.simd.u32x4.splat(src)
+    let ia = std.simd.u32x4.splat(255u32 - a)
+    let i = 0u64
+    while i + 4u64 <= n {
+        let d = std.simd.u32x4.load(dst, at + i * 4u64)
+        std.simd.u32x4.store(s + scale32x4(d, ia), mut dst, at + i * 4u64)
+        i = i + 4u64
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut dst, at + i * 4u64, over32(std.bytes.load_u32_le(dst, at + i * 4u64), src))
+        i = i + 1u64
+    }
+}
+
+/// Source-over of one premultiplied colour through an 8-bit coverage mask.
+@overflow(wrap)
+priv fn blend_mask(mut dst: [u8], at: u64, src: u32, mask: [u8]) {
+    let n = mask.len()
+    let solid = (src >> 24u32) == 255u32
+    let s = std.simd.u32x4.splat(src)
+    let full = std.simd.u32x4.splat(255u32)
+    let sh = std.simd.u32x4.splat(24u32)
+    let i = 0u64
+    while i + 4u64 <= n {
+        let m4 = std.bytes.load_u32_le(mask, i)
+        if m4 == 0xffffffffu32 && solid {
+            std.simd.u32x4.store(s, mut dst, at + i * 4u64)
+        } else if m4 != 0u32 {
+            let m = std.simd.u32x4.from_array([m4 & 255u32, (m4 >> 8u32) & 255u32, (m4 >> 16u32) & 255u32, m4 >> 24u32])
+            let p = scale32x4(s, m)
+            let d = std.simd.u32x4.load(dst, at + i * 4u64)
+            std.simd.u32x4.store(p + scale32x4(d, full - (p >> sh)), mut dst, at + i * 4u64)
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        blend_px(mut dst, at + i * 4u64, src, mask[i].to_u32())
+        i = i + 1u64
+    }
+}
+
+/// Source-over of `n` premultiplied pixels at `src[from..]`, scaled by `alpha`.
+@overflow(wrap)
+priv fn blend_pixels(mut dst: [u8], at: u64, src: [u8], from: u64, n: u64, alpha: u32) {
+    let sp: [u8] = src[from..from + n * 4u64]
+    let al = std.simd.u32x4.splat(alpha)
+    let full = std.simd.u32x4.splat(255u32)
+    let sh = std.simd.u32x4.splat(24u32)
+    let i = 0u64
+    while i + 4u64 <= n {
+        let p = scale32x4(std.simd.u32x4.load(sp, i * 4u64), al)
+        let d = std.simd.u32x4.load(dst, at + i * 4u64)
+        std.simd.u32x4.store(p + scale32x4(d, full - (p >> sh)), mut dst, at + i * 4u64)
+        i = i + 4u64
+    }
+    while i < n {
+        blend_px(mut dst, at + i * 4u64, std.bytes.load_u32_le(sp, i * 4u64), alpha)
+        i = i + 1u64
+    }
+}
+
+/// Source-over of premultiplied pixels at the start of `src` through a coverage mask.
+@overflow(wrap)
+priv fn blend_pixels_mask(mut dst: [u8], at: u64, src: [u8], mask: [u8]) {
+    for i in 0u64..mask.len() {
+        blend_px(mut dst, at + i * 4u64, std.bytes.load_u32_le(src, i * 4u64), mask[i].to_u32())
+    }
+}
+
+@inline(always)
+priv fn cov8(c: f32) -> u32 { (c * 255.0 + 0.5).to_u32() }

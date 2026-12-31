@@ -1,0 +1,394 @@
+namespace scene_layout
+
+/// Metrics of one TrueType face: `cmap` 4/12 glyph lookup, `hmtx` advances and
+/// pair kerning from the GPOS `kern` feature (or a legacy `kern` table).
+/// ASCII glyphs and ASCII pairs are tabulated once at load.
+pub struct FontFace {
+    priv data: Vec<u8>,
+    pub units_per_em: i64,
+    pub ascender: i64,
+    pub descender: i64,
+    priv glyph_count: u64,
+    priv metric_count: u64,
+    priv hmtx: u64,
+    priv cmap: u64,
+    priv cmap_format: u16,
+    priv pairs: Vec<PairTable>,
+    priv kern: u64,
+    priv ascii_glyph: Vec<u16>,
+    priv ascii_kern: Vec<i16>,
+}
+
+@derive(Copy) struct PairTable { lookup: u64, at: u64 }
+
+// Out-of-range reads give 0, so a damaged font yields wrong metrics, never a trap.
+priv fn u16_at(d: [u8], at: u64) -> u64 {
+    if at + 2 <= d.len() { std.bytes.load_u16_be(d, at).to_u64() } else { 0 }
+}
+priv fn i16_at(d: [u8], at: u64) -> i64 {
+    if at + 2 <= d.len() { std.bytes.load_i16_be(d, at).to_i64() } else { 0 }
+}
+priv fn u32_at(d: [u8], at: u64) -> u64 {
+    if at + 4 <= d.len() { std.bytes.load_u32_be(d, at).to_u64() } else { 0 }
+}
+
+/// Offset of a table, or 0 when the font has none.
+priv fn find_table(d: [u8], tag: [u8]) -> u64 {
+    for i in 0..u16_at(d, 4) {
+        let rec = 12 + i * 16
+        if rec + 16 <= d.len() && d[rec..rec + 4] == tag { return u32_at(d, rec + 8) }
+    }
+    0
+}
+
+pub fn FontFace.from_bytes(bytes: [u8]) -> FontFace fails { LayoutError } {
+    let head = find_table(bytes, b"head")
+    let hhea = find_table(bytes, b"hhea")
+    let maxp = find_table(bytes, b"maxp")
+    let hmtx = find_table(bytes, b"hmtx")
+    let cmap_table = find_table(bytes, b"cmap")
+    if head == 0 || hhea == 0 || maxp == 0 || hmtx == 0 || cmap_table == 0 { fail LayoutError.BadFont }
+    let units_per_em = u16_at(bytes, head + 18).to_i64()
+    let metric_count = u16_at(bytes, hhea + 34)
+    if units_per_em == 0 || metric_count == 0 { fail LayoutError.BadFont }
+
+    let cmap: u64 = 0
+    let cmap_format: u16 = 0
+    for i in 0..u16_at(bytes, cmap_table + 2) {
+        let rec = cmap_table + 4 + i * 8
+        let platform = u16_at(bytes, rec)
+        let sub = cmap_table + u32_at(bytes, rec + 4)
+        let format = u16_at(bytes, sub).to_u16()
+        let unicode = platform == 0 || (platform == 3 && (u16_at(bytes, rec + 2) == 1 || u16_at(bytes, rec + 2) == 10))
+        if unicode && (format == 4 || format == 12) && format > cmap_format {
+            cmap = sub
+            cmap_format = format
+        }
+    }
+    if cmap == 0 { fail LayoutError.BadFont }
+
+    let pairs = gpos_kern_tables(bytes)
+    let f = FontFace {
+        data: bytes.to_vec(),
+        units_per_em,
+        ascender: i16_at(bytes, hhea + 4),
+        descender: i16_at(bytes, hhea + 6),
+        glyph_count: u16_at(bytes, maxp + 4),
+        metric_count,
+        hmtx,
+        cmap,
+        cmap_format,
+        kern: if pairs.is_empty() { find_table(bytes, b"kern") } else { 0 },
+        pairs,
+        ascii_glyph: [],
+        ascii_kern: [],
+    }
+    let glyphs = Vec.with_capacity<u16>(128)
+    for c in 0u32..128 { glyphs.push(f.lookup_glyph(c)) }
+    let kerns = Vec.filled<i16>(128 * 128, 0)
+    for l in 32u64..127 {
+        for r in 32u64..127 {
+            kerns[l * 128 + r] = f.lookup_kern(glyphs[l], glyphs[r]).to_i16()
+        }
+    }
+    f.ascii_glyph = move glyphs
+    f.ascii_kern = move kerns
+    f
+}
+
+priv fn FontFace.lookup_glyph(f: FontFace, c: u32) -> u16 {
+    let d = f.data.view_of()
+    let cp = c.to_u64()
+    if f.cmap_format == 12 {
+        let lo: u64 = 0
+        let hi = u32_at(d, f.cmap + 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let g = f.cmap + 16 + mid * 12
+            if cp < u32_at(d, g) {
+                hi = mid
+            } else if cp > u32_at(d, g + 4) {
+                lo = mid + 1
+            } else {
+                return (u32_at(d, g + 8) + cp - u32_at(d, g)).to_u16()
+            }
+        }
+        return 0
+    }
+    if cp > 0xFFFF { return 0 }
+    let seg2 = u16_at(d, f.cmap + 6)
+    let ends = f.cmap + 14
+    let lo: u64 = 0
+    let hi = seg2 / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u16_at(d, ends + mid * 2) < cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= seg2 / 2 { return 0 }
+    let start = u16_at(d, ends + seg2 + 2 + lo * 2)
+    if cp < start { return 0 }
+    let delta = u16_at(d, ends + seg2 * 2 + 2 + lo * 2)
+    let range_at = ends + seg2 * 3 + 2 + lo * 2
+    let range = u16_at(d, range_at)
+    if range == 0 { return ((cp + delta) & 0xFFFF).to_u16() }
+    let g = u16_at(d, range_at + range + (cp - start) * 2)
+    if g == 0 { 0 } else { ((g + delta) & 0xFFFF).to_u16() }
+}
+
+/// Glyph index for a code point (0 = missing glyph).
+pub fn FontFace.glyph(f: FontFace, c: u32) -> u16 {
+    if c < 128 { f.ascii_glyph[c.to_u64()] } else { f.lookup_glyph(c) }
+}
+
+/// Advance width in font units.
+pub fn FontFace.advance(f: FontFace, glyph: u16) -> i64 {
+    let g = std.num.min(glyph.to_u64(), f.metric_count - 1)
+    u16_at(f.data.view_of(), f.hmtx + g * 4).to_i64()
+}
+
+/// Kerning in font units between two adjacent code points.
+pub fn FontFace.kern_chars(f: FontFace, left: u32, right: u32) -> i64 {
+    if left < 128 && right < 128 {
+        f.ascii_kern[left.to_u64() * 128 + right.to_u64()].to_i64()
+    } else {
+        f.lookup_kern(f.glyph(left), f.glyph(right))
+    }
+}
+
+/// Subtables of every PairPos lookup reachable from a `kern` feature of the
+/// Latin (else default) script, in lookup order.
+priv fn gpos_kern_tables(d: [u8]) -> Vec<PairTable> {
+    let out: Vec<PairTable> = []
+    let gpos = find_table(d, b"GPOS")
+    if gpos == 0 { return out }
+    let scripts = gpos + u16_at(d, gpos + 4)
+    let features = gpos + u16_at(d, gpos + 6)
+    let lookups = gpos + u16_at(d, gpos + 8)
+    let script: u64 = 0
+    for i in 0..u16_at(d, scripts) {
+        let rec = scripts + 2 + i * 6
+        if rec + 6 > d.len() { break }
+        let latin = d[rec..rec + 4] == b"latn"
+        if latin || (script == 0 && d[rec..rec + 4] == b"DFLT") { script = scripts + u16_at(d, rec + 4) }
+        if latin { break }
+    }
+    if script == 0 || u16_at(d, script) == 0 { return out }
+    let lang = script + u16_at(d, script)
+    let used: Vec<u64> = []
+    for i in 0..u16_at(d, lang + 4) {
+        let rec = features + 2 + u16_at(d, lang + 6 + i * 2) * 6
+        if rec + 6 > d.len() || d[rec..rec + 4] != b"kern" { continue }
+        let feature = features + u16_at(d, rec + 4)
+        for k in 0..u16_at(d, feature + 2) {
+            let index = u16_at(d, feature + 4 + k * 2)
+            if !used.contains(index) { used.push(index) }
+        }
+    }
+    used.sort()
+    for index in used {
+        let lookup = lookups + u16_at(d, lookups + 2 + index * 2)
+        let kind = u16_at(d, lookup)
+        for k in 0..u16_at(d, lookup + 4) {
+            let sub = lookup + u16_at(d, lookup + 6 + k * 2)
+            let sub_kind = kind
+            if kind == 9 {
+                sub_kind = u16_at(d, sub + 2)
+                sub = sub + u32_at(d, sub + 4)
+            }
+            if sub_kind == 2 { out.push(PairTable { lookup: index, at: sub }) }
+        }
+    }
+    out
+}
+
+/// Coverage index of `glyph`, or `.None` when it isn't covered.
+priv fn coverage(d: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let ranges = u16_at(d, at) == 2
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let rec = at + 4 + mid * (if ranges { 6 } else { 2 })
+        let first = u16_at(d, rec)
+        let last = if ranges { u16_at(d, rec + 2) } else { first }
+        if glyph < first {
+            hi = mid
+        } else if glyph > last {
+            lo = mid + 1
+        } else {
+            return .Some(if ranges { u16_at(d, rec + 4) + glyph - first } else { mid })
+        }
+    }
+    .None
+}
+
+priv fn glyph_class(d: [u8], at: u64, glyph: u64) -> u64 {
+    if u16_at(d, at) == 1 {
+        let start = u16_at(d, at + 2)
+        if glyph < start || glyph - start >= u16_at(d, at + 4) { return 0 }
+        return u16_at(d, at + 6 + (glyph - start) * 2)
+    }
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let rec = at + 4 + mid * 6
+        if glyph < u16_at(d, rec) {
+            hi = mid
+        } else if glyph > u16_at(d, rec + 2) {
+            lo = mid + 1
+        } else {
+            return u16_at(d, rec + 4)
+        }
+    }
+    0
+}
+
+priv fn bit_count(x: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..16 { n = n + ((x >> i) & 1) }
+    n
+}
+
+/// First-glyph X advance change from one PairPos subtable; `.None` if it doesn't apply.
+priv fn pair_value(d: [u8], t: u64, left: u64, right: u64) -> Option<i64> {
+    let .Some(index) = coverage(d, t + u16_at(d, t + 2), left) else { return .None }
+    let f1 = u16_at(d, t + 4)
+    let size1 = bit_count(f1) * 2
+    let size = size1 + bit_count(u16_at(d, t + 6)) * 2
+    let x_advance = bit_count(f1 & 3) * 2
+    let has_advance = f1 & 4 != 0
+    if u16_at(d, t) == 1 {
+        if index >= u16_at(d, t + 8) { return .None }
+        let set = t + u16_at(d, t + 10 + index * 2)
+        let lo: u64 = 0
+        let hi = u16_at(d, set)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let rec = set + 2 + mid * (2 + size)
+            let second = u16_at(d, rec)
+            if right < second {
+                hi = mid
+            } else if right > second {
+                lo = mid + 1
+            } else {
+                return .Some(if has_advance { i16_at(d, rec + 2 + x_advance) } else { 0 })
+            }
+        }
+        return .None
+    }
+    let c1 = glyph_class(d, t + u16_at(d, t + 8), left)
+    let c2 = glyph_class(d, t + u16_at(d, t + 10), right)
+    let count2 = u16_at(d, t + 14)
+    if c1 >= u16_at(d, t + 12) || c2 >= count2 { return .None }
+    .Some(if has_advance { i16_at(d, t + 16 + (c1 * count2 + c2) * size + x_advance) } else { 0 })
+}
+
+priv fn FontFace.lookup_kern(f: FontFace, left: u16, right: u16) -> i64 {
+    let d = f.data.view_of()
+    let l = left.to_u64()
+    let r = right.to_u64()
+    if f.kern != 0 { return legacy_kern(d, f.kern, l, r) }
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < f.pairs.len() {
+        let p = f.pairs[i]
+        i = i + 1
+        if pair_value(d, p.at, l, r) is .Some(v) {
+            total = total + v
+            // Only the first matching subtable of a lookup applies.
+            while i < f.pairs.len() && f.pairs[i].lookup == p.lookup { i = i + 1 }
+        }
+    }
+    total
+}
+
+priv fn legacy_kern(d: [u8], table: u64, left: u64, right: u64) -> i64 {
+    let key = (left << 16) | right
+    let at = table + 4
+    for _ in 0..u16_at(d, table + 2) {
+        // Horizontal kerning values, format 0.
+        if u16_at(d, at + 4) & 0xFF07 == 1 {
+            let lo: u64 = 0
+            let hi = u16_at(d, at + 6)
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let rec = at + 14 + mid * 6
+                let k = u32_at(d, rec)
+                if k == key { return i16_at(d, rec + 4) }
+                if k < key { lo = mid + 1 } else { hi = mid }
+            }
+        }
+        at = at + u16_at(d, at + 2)
+    }
+    0
+}
+
+/// Ascent and descent (both positive, in px) at a font size.
+pub fn FontFace.ascent_px(f: FontFace, font_size: f64) -> f64 {
+    f.ascender.to_f64() * font_size / f.units_per_em.to_f64()
+}
+pub fn FontFace.descent_px(f: FontFace, font_size: f64) -> f64 {
+    -f.descender.to_f64() * font_size / f.units_per_em.to_f64()
+}
+
+/// The three Inter faces a scene can use.
+pub struct FontSet {
+    pub regular: FontFace,
+    pub semibold: FontFace,
+    pub extrabold: FontFace,
+}
+
+pub fn FontSet.from_bytes(reg: [u8], semi: [u8], bold: [u8]) -> FontSet fails { LayoutError } {
+    FontSet {
+        regular: FontFace.from_bytes(reg)?,
+        semibold: FontFace.from_bytes(semi)?,
+        extrabold: FontFace.from_bytes(bold)?,
+    }
+}
+
+/// `<500` regular, `500..=699` semibold, `>=700` extrabold.
+pub fn FontSet.face(s: FontSet, font_weight: u16) -> view FontFace {
+    if font_weight < 500 { s.regular } else if font_weight < 700 { s.semibold } else { s.extrabold }
+}
+
+/// Width in px of `text` on one line, after CSS whitespace collapsing.
+pub fn FontSet.measure(s: FontSet, text: str, font_size: f32, font_weight: u16) -> f32 {
+    let run = InlineRun.new()
+    run.push_text(s, 0, text, font_size, font_weight)
+    run.max_content(s).to_f32()
+}
+
+/// Greedily wraps `text` to `max_width` px, giving each line's collapsed text.
+/// A word wider than `max_width` keeps its own line and overflows.
+pub fn FontSet.wrap(s: FontSet, text: str, font_size: f32, font_weight: u16, max_width: f32) -> Vec<str> {
+    let run = InlineRun.new()
+    run.push_text(s, 0, text, font_size, font_weight)
+    let out: Vec<str> = []
+    for line in run.break_lines(s, max_width.to_f64()) {
+        out.push(run.text(run.segs[line.from].start, run.segs[line.to - 1].end))
+    }
+    out
+}
+
+/// Baseline of a line box starting at `line_y`. A negative `line_height` means `normal`.
+pub fn FontSet.baseline(s: FontSet, line_y: f32, font_size: f32, line_height: f32, font_weight: u16) -> f32 {
+    let f = s.face(font_weight)
+    let size = font_size.to_f64()
+    (line_y.to_f64() + line_ascent(f, size, line_height_px(f, size, line_height))).to_f32()
+}
+
+/// Distance from a line box's top to its baseline: half leading plus ascent. Like Chrome, rounds
+/// ascent and descent to whole pixels and the half leading down.
+fn line_ascent(f: FontFace, font_size: f64, line_height_px: f64) -> f64 {
+    let ascent = whole(f.ascent_px(font_size))
+    let half_leading = (line_height_px - (ascent + whole(f.descent_px(font_size)))) * 0.5
+    std.f64.floor(half_leading) + ascent
+}
+
+/// Height of a line box; `normal` is the rounded ascent plus descent (Inter has no line gap).
+fn line_height_px(f: FontFace, font_size: f64, line_height: f32) -> f64 {
+    if line_height < 0.0 { whole(f.ascent_px(font_size)) + whole(f.descent_px(font_size)) } else { font_size * line_height.to_f64() }
+}
+
+priv fn whole(x: f64) -> f64 { std.f64.floor(x + 0.5) }

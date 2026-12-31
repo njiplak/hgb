@@ -1,0 +1,944 @@
+namespace raster
+
+/// Face metrics in font units. `descender` is negative, as in the font's `hhea` table.
+@derive(Copy)
+pub struct FontMetrics { pub units_per_em: f32, pub ascender: f32, pub descender: f32 }
+
+priv struct Face {
+    /// Which of the atlas's files it is in: instances of a variable font share theirs.
+    file: u64,
+    weight: u16,
+    vary: Variation,
+    /// Whether outlines depend on the size they are drawn at.
+    sized: bool,
+    metrics: FontMetrics,
+    glyph_count: u32,
+    hmetric_count: u32,
+    long_loca: bool,
+    loca: u64,
+    glyf: u64,
+    glyf_end: u64,
+    hmtx: u64,
+    cmap: u64,
+    cmap_format: u32,
+    /// Absolute offsets of GPOS pair-adjustment subtables, grouped by lookup.
+    kern: Vec<KernTable>,
+}
+
+@derive(Copy)
+priv struct KernTable { lookup: u32, at: u64 }
+
+/// A rasterized glyph: `w * h` coverage bytes at `at` in the atlas, placed at `(left, top)`
+/// from the whole-pixel pen position.
+@derive(Copy)
+priv struct GlyphBitmap { at: u64, w: u32, h: u32, left: i32, top: i32 }
+
+/// How one character is drawn: a glyph, the face it is from (another one when the wanted face lacks
+/// the character), its advance in units of the wanted face, and a mark to draw over it, or 0.
+@derive(Copy)
+priv struct CharInfo { face: u64, glyph: u32, advance: f32, mark: u32 }
+
+/// Characters that are another one with U+0338 COMBINING LONG SOLIDUS OVERLAY on top. Browsers take
+/// them apart when a font only has the pieces.
+priv const NEGATED: [(u32, u32); 14] = [
+    (0x2204u32, 0x2203u32), (0x2209u32, 0x2208u32), (0x220cu32, 0x220bu32), (0x2224u32, 0x2223u32), (0x2226u32, 0x2225u32),
+    (0x2241u32, 0x223cu32), (0x2244u32, 0x2243u32), (0x2247u32, 0x2245u32), (0x2249u32, 0x2248u32), (0x2260u32, 0x3du32),
+    (0x2262u32, 0x2261u32), (0x226eu32, 0x3cu32), (0x226fu32, 0x3eu32), (0x2270u32, 0x2264u32),
+]
+
+@derive(Copy)
+priv struct OutlinePoint { x: f32, y: f32, on: bool }
+
+/// Which face to draw with: 0 = sans, 1 = mono, 2 = math serif (docs/MOTION_CANVAS_CONTRACT.md).
+@derive(Copy)
+priv struct FaceEntry { family: u8, weight: u16, italic: bool, face: u64 }
+
+/// A glyph of the current run, at whole target pixels.
+@derive(Copy)
+priv struct PlacedGlyph { g: GlyphBitmap, x: i64, y: i64 }
+
+/// The three Inter faces, any added ones, plus caches. A glyph is rasterized once per face, size (in
+/// tenths of a pixel), glyph id, quarter-pixel phase and dark or light colour, then reused; outlined
+/// glyphs once per outline width.
+pub struct FontAtlas {
+    /// Applies the font's GPOS `kern` pairs, as browsers do. On by default.
+    pub kerning: bool,
+    files: Vec<Vec<u8>>,
+    faces: Vec<Face>,
+    /// Instances of size-dependent faces, by face and size.
+    sizes: Map<u64, u64>,
+    registry: Vec<FaceEntry>,
+    chars: Map<u64, CharInfo>,
+    pairs: Map<u64, f32>,
+    glyphs: Map<u64, u32>,
+    outlines: Map<u64, u32>,
+    bitmaps: Vec<GlyphBitmap>,
+    coverage: Vec<u8>,
+    raster_count: u64,
+    points: Vec<OutlinePoint>,
+    ends: Vec<u64>,
+    accum: Vec<f32>,
+    geom: Geom,
+    row: Vec<u8>,
+    placed: Vec<PlacedGlyph>,
+}
+
+/// How far outlines grow on every side, in pixels at any size. Chrome on macOS thickens text, light
+/// text more; these fit its renders of Inter best (examples/baseline).
+priv const EMBOLDEN_DARK: f32 = 0.3
+priv const EMBOLDEN_LIGHT: f32 = 0.42
+
+/// Coverage bytes kept before the glyph cache starts over (sizes that animate add new entries).
+priv const MAX_COVERAGE: u64 = 67108864u64
+
+/// Builds an atlas from the Regular (400), SemiBold (600) and ExtraBold (800) TTF files.
+pub fn FontAtlas.from_bytes(regular: [u8], semibold: [u8], extrabold: [u8]) -> FontAtlas fails { std.Malformed } {
+    let files = Vec.with_capacity<Vec<u8>>(3u64)
+    let faces = Vec.with_capacity<Face>(3u64)
+    for (d, weight) in [(regular, 400u16), (semibold, 600u16), (extrabold, 800u16)] {
+        faces.push(parse_face(d, files.len(), weight, 0.0)?)
+        files.push(d.to_vec())
+    }
+    let registry = Vec.with_capacity<FaceEntry>(16u64)
+    registry.push(FaceEntry { family: 0u8, weight: 400u16, italic: false, face: 0u64 })
+    registry.push(FaceEntry { family: 0u8, weight: 600u16, italic: false, face: 1u64 })
+    registry.push(FaceEntry { family: 0u8, weight: 800u16, italic: false, face: 2u64 })
+    FontAtlas {
+        kerning: true,
+        files: move files,
+        faces: move faces,
+        sizes: Map.new<u64, u64>(),
+        registry: move registry,
+        chars: Map.new<u64, CharInfo>(),
+        pairs: Map.new<u64, f32>(),
+        glyphs: Map.new<u64, u32>(),
+        outlines: Map.new<u64, u32>(),
+        bitmaps: Vec.new<GlyphBitmap>(),
+        coverage: Vec.new<u8>(),
+        raster_count: 0u64,
+        points: Vec.new<OutlinePoint>(),
+        ends: Vec.new<u64>(),
+        accum: Vec.new<f32>(),
+        geom: new_geom(),
+        row: Vec.new<u8>(),
+        placed: Vec.new<PlacedGlyph>(),
+    }
+}
+
+/// Registers a TTF for `(family_id, weight, italic)`, replacing an earlier one for `TextRunEx`.
+/// Plain `TextRun`s always use the three faces from `FontAtlas.from_bytes`. A variable font is set to
+/// `weight`, and to an optical size that follows the font size, as browsers do.
+pub fn FontAtlas.add_face(mut a: FontAtlas, family_id: u8, weight: u16, italic: bool, ttf_bytes: [u8]) fails { std.Malformed } {
+    // Cache keys have room for 256 faces.
+    if a.faces.len() >= 256u64 { fail std.Malformed { at: 0u64 } }
+    let file = a.files.find_index { f => f.view_of() == ttf_bytes } ?? a.files.len()
+    let parsed = parse_face(ttf_bytes, file, weight, 0.0)?
+    if file == a.files.len() { a.files.push(ttf_bytes.to_vec()) }
+    let face = a.faces.len()
+    a.faces.push(move parsed)
+    for i in 0u64..a.registry.len() {
+        let e = a.registry[i]
+        if e.family == family_id && e.weight == weight && e.italic == italic {
+            a.registry[i] = FaceEntry { family: family_id, weight, italic, face }
+            return
+        }
+    }
+    a.registry.push(FaceEntry { family: family_id, weight, italic, face })
+}
+
+/// Index of the registered face closest in weight, the heavier of two as close. Falls back to
+/// upright when the family has no italic, and to sans when the family isn't registered.
+pub fn FontAtlas.find_face(a: FontAtlas, family_id: u8, weight: u16, italic: bool) -> u64 {
+    if best_face(a.registry, family_id, weight, italic) is .Some(f) { return f }
+    if italic { if best_face(a.registry, family_id, weight, false) is .Some(f) { return f } }
+    // A family with nothing but italics still beats another family.
+    if !italic { if best_face(a.registry, family_id, weight, true) is .Some(f) { return f } }
+    if italic { if best_face(a.registry, 0u8, weight, true) is .Some(f) { return f } }
+    best_face(a.registry, 0u8, weight, false) ?? 0u64
+}
+
+priv fn best_face(entries: [FaceEntry], family: u8, weight: u16, italic: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let gap = 0u32
+    let best_weight = 0u16
+    for e in entries {
+        if e.family != family || e.italic != italic { continue }
+        let d = if e.weight > weight { (e.weight - weight).to_u32() } else { (weight - e.weight).to_u32() }
+        if best.is_none() || d < gap || (d == gap && e.weight > best_weight) {
+            best = .Some(e.face)
+            gap = d
+            best_weight = e.weight
+        }
+    }
+    best
+}
+
+/// Metrics of a face from `FontAtlas.find_face`.
+pub fn FontAtlas.face_metrics(a: FontAtlas, face: u64) -> FontMetrics { a.faces[face].metrics }
+
+/// Width of `text` in pixels in a face from `FontAtlas.find_face`, with `letter_spacing` after every
+/// character, as canvas measures it.
+pub fn FontAtlas.measure_face(mut a: FontAtlas, text: str, font_size: f32, letter_spacing: f32, face: u64) -> f32 {
+    let sized = sized_face(mut a, face, font_size)
+    let units = 0.0f32
+    let spacing = 0.0f32
+    let prev = 0u32
+    for ch in text.chars() {
+        let code: u32 = ch
+        let info = char_info(mut a, sized, code)
+        units = units + (if info.face == sized { pair_kern(mut a, sized, prev, info.glyph) } else { 0.0f32 }) + info.advance
+        spacing = spacing + letter_spacing
+        prev = if info.face == sized { info.glyph } else { 0u32 }
+    }
+    units * font_size / a.faces[sized].metrics.units_per_em + spacing
+}
+
+/// Face index for a CSS weight: 0 below 500, 1 for 500..=699, 2 from 700.
+pub fn face_index(weight: u16) -> u64 {
+    if weight < 500u16 { 0u64 } else if weight < 700u16 { 1u64 } else { 2u64 }
+}
+
+pub fn FontAtlas.metrics(a: FontAtlas, weight: u16) -> FontMetrics { a.faces[face_index(weight)].metrics }
+
+/// How many glyph bitmaps were rasterized so far; flat once the cache is warm.
+pub fn FontAtlas.rasterized(a: FontAtlas) -> u64 { a.raster_count }
+
+/// Width of `text` in pixels, kerning included.
+pub fn FontAtlas.measure(mut a: FontAtlas, text: str, font_size: f32, font_weight: u16) -> f32 {
+    a.measure_face(text, font_size, 0.0, face_index(font_weight))
+}
+
+/// The instance of `face` for a font size: another face when the font has optical sizes. They come in
+/// whole pixels, so text that grows doesn't need one per frame.
+priv fn sized_face(mut a: FontAtlas, face: u64, size: f32) -> u64 {
+    if !a.faces[face].sized { return face }
+    let file = a.faces[face].file
+    let (lo, hi) = axis_range(a.files[file], OPSZ) ?? (0.0f32, 0.0f32)
+    let opsz = std.f32.floor(std.f32.max(std.f32.min(size, hi), lo) + 0.5)
+    let key = (face << 32u64) | opsz.to_u64()
+    if a.sizes.lookup(key) is .Some(f) { return f }
+    // Cache keys have room for 256 faces.
+    if a.faces.len() >= 256u64 { return face }
+    let instance = try { parse_face(a.files[file], file, a.faces[face].weight, opsz)? } catch { std.Malformed { .. } => return face }
+    instance.sized = false
+    let at = a.faces.len()
+    a.faces.push(move instance)
+    a.sizes.insert(key, at)
+    at
+}
+
+priv fn char_info(mut a: FontAtlas, face: u64, code: u32) -> CharInfo {
+    let key = (face << 32u64) | code.to_u64()
+    if a.chars.lookup(key) is .Some(v) { return v }
+    let info = find_char(a, face, code)
+    a.chars.insert(key, info)
+    info
+}
+
+priv fn find_char(a: FontAtlas, face: u64, code: u32) -> CharInfo {
+    let f = a.faces[face]
+    let d: [u8] = a.files[f.file]
+    let g = glyph_index(d, f, code)
+    let own = CharInfo { face, glyph: g, advance: glyph_advance(d, f, g), mark: 0u32 }
+    // Joiners and variation selectors have nothing to show in any font.
+    if g != 0u32 || code < 32u32 || (code >= 0x200bu32 && code <= 0x200fu32) || (code >= 0xfe00u32 && code <= 0xfe0fu32) { return own }
+    for (whole, base) in NEGATED {
+        if whole != code { continue }
+        let b = glyph_index(d, f, base)
+        let m = glyph_index(d, f, 0x338u32)
+        if b != 0u32 && m != 0u32 { return CharInfo { face, glyph: b, advance: glyph_advance(d, f, b), mark: m } }
+    }
+    // The closest weight among the other registered faces that have it, sans first.
+    let best = own
+    let gap = std.u32.MAX
+    for e in a.registry {
+        let o = a.faces[e.face]
+        let od: [u8] = a.files[o.file]
+        let og = glyph_index(od, o, code)
+        if og == 0u32 { continue }
+        let away = if e.weight > f.weight { (e.weight - f.weight).to_u32() } else { (f.weight - e.weight).to_u32() }
+        let score = e.family.to_u32() * 4096u32 + (if e.italic { 2048u32 } else { 0u32 }) + away
+        if score < gap {
+            gap = score
+            best = CharInfo { face: e.face, glyph: og, advance: glyph_advance(od, o, og) * f.metrics.units_per_em / o.metrics.units_per_em, mark: 0u32 }
+        }
+    }
+    best
+}
+
+priv fn pair_kern(mut a: FontAtlas, face: u64, left: u32, right: u32) -> f32 {
+    if !a.kerning || left == 0u32 || right == 0u32 { return 0.0 }
+    let key = (face << 32u64) | (left.to_u64() << 16u64) | right.to_u64()
+    if a.pairs.lookup(key) is .Some(v) { return v }
+    let v = find_kern(a.files[a.faces[face].file], a.faces[face], left, right)
+    a.pairs.insert(key, v)
+    v
+}
+
+// ---------------------------------------------------------------------------------------------
+// TrueType tables. Readers return 0 past the end, so a damaged font draws wrong but never traps.
+// ---------------------------------------------------------------------------------------------
+
+@inline
+priv fn be16(d: [u8], at: u64) -> u32 {
+    if d.len() < 2u64 || at > d.len() - 2u64 { return 0u32 }
+    (d[at].to_u32() << 8u32) | d[at + 1u64].to_u32()
+}
+
+@inline
+priv fn be16s(d: [u8], at: u64) -> i32 {
+    let v = be16(d, at).to_i32()
+    if v >= 32768i32 { v - 65536i32 } else { v }
+}
+
+@inline
+priv fn be32(d: [u8], at: u64) -> u64 { (be16(d, at).to_u64() << 16u64) | be16(d, at + 2u64).to_u64() }
+
+@inline
+priv fn byte_at(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0u32 } }
+
+/// Offset and length of a table; `(0, 0)` when missing or out of the file.
+priv fn find_table(d: [u8], tag: [u8]) -> (u64, u64) {
+    let n = be16(d, 4u64).to_u64()
+    for i in 0u64..n {
+        let rec = 12u64 + i * 16u64
+        if rec + 16u64 > d.len() { break }
+        if std.bytes.eq(d[rec..rec + 4u64], tag) {
+            let at = be32(d, rec + 8u64)
+            let len = be32(d, rec + 12u64)
+            if at <= d.len() && len <= d.len() - at { return (at, len) }
+        }
+    }
+    (0u64, 0u64)
+}
+
+priv fn need_table(d: [u8], tag: [u8]) -> (u64, u64) fails { std.Malformed } {
+    let t = find_table(d, tag)
+    if t.1 == 0u64 { fail std.Malformed { at: 0u64 } }
+    t
+}
+
+/// `opsz` is the optical size for variable fonts that have the axis; 0 takes the smallest.
+priv fn parse_face(d: [u8], file: u64, weight: u16, opsz: f32) -> Face fails { std.Malformed } {
+    let head = need_table(d, b"head")?
+    let hhea = need_table(d, b"hhea")?
+    let maxp = need_table(d, b"maxp")?
+    let hmtx = need_table(d, b"hmtx")?
+    let loca = need_table(d, b"loca")?
+    let glyf = need_table(d, b"glyf")?
+    let cmap = need_table(d, b"cmap")?
+    let upem = be16(d, head.0 + 18u64)
+    let hmetrics = be16(d, hhea.0 + 34u64)
+    if upem == 0u32 || hmetrics == 0u32 { fail std.Malformed { at: head.0 } }
+    // Prefer format 12 (all of Unicode) over format 4 (BMP only).
+    let sub = 0u64
+    let format = 0u32
+    for i in 0u64..be16(d, cmap.0 + 2u64).to_u64() {
+        let at = cmap.0 + be32(d, cmap.0 + 4u64 + i * 8u64 + 4u64)
+        let f = be16(d, at)
+        if f == 12u32 || (f == 4u32 && format != 12u32) {
+            sub = at
+            format = f
+        }
+    }
+    if format == 0u32 { fail std.Malformed { at: cmap.0 } }
+    Face {
+        file,
+        weight,
+        vary: variation_at(d, weight.to_f32(), opsz),
+        sized: axis_range(d, OPSZ).is_some(),
+        metrics: FontMetrics {
+            units_per_em: upem.to_f32(),
+            ascender: be16s(d, hhea.0 + 4u64).to_f32(),
+            descender: be16s(d, hhea.0 + 6u64).to_f32(),
+        },
+        glyph_count: be16(d, maxp.0 + 4u64),
+        hmetric_count: hmetrics,
+        long_loca: be16(d, head.0 + 50u64) != 0u32,
+        loca: loca.0,
+        glyf: glyf.0,
+        glyf_end: glyf.0 + glyf.1,
+        hmtx: hmtx.0,
+        cmap: sub,
+        cmap_format: format,
+        kern: kern_tables(d),
+    }
+}
+
+priv fn glyph_index(d: [u8], f: Face, code: u32) -> u32 {
+    let t = f.cmap
+    if f.cmap_format == 12u32 {
+        let lo = 0u64
+        let hi = be32(d, t + 12u64)
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            let g = t + 16u64 + mid * 12u64
+            if code.to_u64() < be32(d, g) { hi = mid }
+            else if code.to_u64() > be32(d, g + 4u64) { lo = mid + 1u64 }
+            else { return (be32(d, g + 8u64) + code.to_u64() - be32(d, g)).to_u32() }
+        }
+        return 0u32
+    }
+    if code > 0xffffu32 { return 0u32 }
+    let segx2 = be16(d, t + 6u64).to_u64()
+    let i = 0u64
+    while i < segx2 {
+        if be16(d, t + 14u64 + i) >= code {
+            let start = be16(d, t + 16u64 + segx2 + i)
+            if code < start { return 0u32 }
+            let delta = be16(d, t + 16u64 + segx2 * 2u64 + i)
+            let ro_at = t + 16u64 + segx2 * 3u64 + i
+            let ro = be16(d, ro_at).to_u64()
+            if ro == 0u64 { return (code + delta) & 0xffffu32 }
+            let g = be16(d, ro_at + ro + (code - start).to_u64() * 2u64)
+            return if g == 0u32 { 0u32 } else { (g + delta) & 0xffffu32 }
+        }
+        i = i + 2u64
+    }
+    0u32
+}
+
+priv fn glyph_advance(d: [u8], f: Face, glyph: u32) -> f32 {
+    let i = std.num.min(glyph, f.hmetric_count - 1u32)
+    be16(d, f.hmtx + i.to_u64() * 4u64).to_f32() + advance_delta(d, f.vary, glyph)
+}
+
+/// Byte range of a glyph's outline; empty for blank glyphs.
+priv fn glyph_range(d: [u8], f: Face, glyph: u32) -> (u64, u64) {
+    if glyph >= f.glyph_count { return (0u64, 0u64) }
+    let i = glyph.to_u64()
+    let (a, b) = if f.long_loca {
+        (be32(d, f.loca + i * 4u64), be32(d, f.loca + i * 4u64 + 4u64))
+    } else {
+        (be16(d, f.loca + i * 2u64).to_u64() * 2u64, be16(d, f.loca + i * 2u64 + 2u64).to_u64() * 2u64)
+    }
+    if b <= a || f.glyf + b > f.glyf_end { return (0u64, 0u64) }
+    (f.glyf + a, f.glyf + b)
+}
+
+/// 2x3 matrix from glyph space to the parent's.
+@derive(Copy)
+priv struct GlyphXf { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32 }
+
+/// Appends the outline of `glyph` in font units, y up, following composites.
+priv fn load_outline(d: [u8], f: Face, glyph: u32, xf: GlyphXf, depth: u32, mut pts: Vec<OutlinePoint>, mut ends: Vec<u64>) {
+    let (at, end) = glyph_range(d, f, glyph)
+    if end < at + 10u64 || depth > 6u32 { return }
+    let contours = be16s(d, at)
+    if contours < 0i32 {
+        load_composite(d, f, glyph, at + 10u64, end, xf, depth, mut pts, mut ends)
+        return
+    }
+    let nc = contours.to_u64()
+    if nc == 0u64 { return }
+    let base = pts.len()
+    let np = be16(d, at + 10u64 + (nc - 1u64) * 2u64).to_u64() + 1u64
+    let p = at + 10u64 + nc * 2u64
+    p = p + 2u64 + be16(d, p).to_u64()
+    if p + np / 128u64 > end { return }
+    let flags = Vec.with_capacity<u32>(np)
+    while flags.len() < np {
+        let fl = byte_at(d, p)
+        p = p + 1u64
+        flags.push(fl)
+        if (fl & 8u32) != 0u32 {
+            let rep = byte_at(d, p)
+            p = p + 1u64
+            while rep > 0u32 && flags.len() < np {
+                flags.push(fl)
+                rep = rep - 1u32
+            }
+        }
+    }
+    let xs = Vec.with_capacity<f32>(np)
+    p = read_coords(d, p, flags, 2u32, 16u32, mut xs)
+    let ys = Vec.with_capacity<f32>(np)
+    let _ = read_coords(d, p, flags, 4u32, 32u32, mut ys)
+    let stops = Vec.with_capacity<u64>(nc)
+    for c in 0u64..nc { stops.push(std.num.min(be16(d, at + 10u64 + c * 2u64).to_u64() + 1u64, np)) }
+    vary_points(d, f.vary, glyph, stops, mut xs, mut ys)
+    for i in 0u64..np {
+        let x = xs[i]
+        let y = ys[i]
+        pts.push(OutlinePoint { x: xf.a * x + xf.c * y + xf.e, y: xf.b * x + xf.d * y + xf.f, on: (flags[i] & 1u32) != 0u32 })
+    }
+    for stop in stops { ends.push(base + stop) }
+}
+
+priv fn read_coords(d: [u8], from: u64, flags: [u32], short: u32, same: u32, mut out: Vec<f32>) -> u64 {
+    let p = from
+    let v = 0i32
+    for fl in flags {
+        if (fl & short) != 0u32 {
+            let delta = byte_at(d, p).to_i32()
+            p = p + 1u64
+            v = if (fl & same) != 0u32 { v + delta } else { v - delta }
+        } else if (fl & same) == 0u32 {
+            v = v + be16s(d, p)
+            p = p + 2u64
+        }
+        out.push(v.to_f32())
+    }
+    p
+}
+
+priv fn load_composite(d: [u8], f: Face, glyph: u32, from: u64, end: u64, xf: GlyphXf, depth: u32, mut pts: Vec<OutlinePoint>, mut ends: Vec<u64>) {
+    let parts = Vec.new<CompositePart>()
+    let xs = Vec.new<f32>()
+    let ys = Vec.new<f32>()
+    let p = from
+    while p + 4u64 <= end {
+        let fl = be16(d, p)
+        let child = be16(d, p + 2u64)
+        p = p + 4u64
+        let dx = 0.0f32
+        let dy = 0.0f32
+        let xy = (fl & 2u32) != 0u32
+        // Args are offsets when bit 1 is set. Point matching (rare, not in Inter) places at 0,0.
+        if (fl & 1u32) != 0u32 {
+            if xy { dx = be16s(d, p).to_f32(); dy = be16s(d, p + 2u64).to_f32() }
+            p = p + 4u64
+        } else {
+            if xy { dx = signed8(byte_at(d, p)); dy = signed8(byte_at(d, p + 1u64)) }
+            p = p + 2u64
+        }
+        let a = 1.0f32
+        let b = 0.0f32
+        let c = 0.0f32
+        let e = 1.0f32
+        if (fl & 8u32) != 0u32 {
+            a = f2dot14(d, p)
+            e = a
+            p = p + 2u64
+        } else if (fl & 0x40u32) != 0u32 {
+            a = f2dot14(d, p)
+            e = f2dot14(d, p + 2u64)
+            p = p + 4u64
+        } else if (fl & 0x80u32) != 0u32 {
+            a = f2dot14(d, p)
+            b = f2dot14(d, p + 2u64)
+            c = f2dot14(d, p + 4u64)
+            e = f2dot14(d, p + 6u64)
+            p = p + 8u64
+        }
+        parts.push(CompositePart { child, a, b, c, d: e })
+        xs.push(dx)
+        ys.push(dy)
+        if (fl & 0x20u32) == 0u32 { break }
+    }
+    vary_points(d, f.vary, glyph, [], mut xs, mut ys)
+    for i in 0u64..parts.len() {
+        let q = parts[i]
+        let sub = GlyphXf {
+            a: xf.a * q.a + xf.c * q.b, b: xf.b * q.a + xf.d * q.b,
+            c: xf.a * q.c + xf.c * q.d, d: xf.b * q.c + xf.d * q.d,
+            e: xf.a * xs[i] + xf.c * ys[i] + xf.e, f: xf.b * xs[i] + xf.d * ys[i] + xf.f,
+        }
+        load_outline(d, f, q.child, sub, depth + 1u32, mut pts, mut ends)
+    }
+}
+
+/// A glyph inside another one, with the matrix it is drawn through.
+@derive(Copy)
+priv struct CompositePart { child: u32, a: f32, b: f32, c: f32, d: f32 }
+
+priv fn signed8(v: u32) -> f32 { if v >= 128u32 { v.to_f32() - 256.0 } else { v.to_f32() } }
+priv fn f2dot14(d: [u8], at: u64) -> f32 { be16s(d, at).to_f32() / 16384.0 }
+
+// ---------------------------------------------------------------------------------------------
+// GPOS pair kerning
+// ---------------------------------------------------------------------------------------------
+
+/// Pair-adjustment subtables reached from any `kern` feature, extension lookups unwrapped.
+priv fn kern_tables(d: [u8]) -> Vec<KernTable> {
+    let out = Vec.new<KernTable>()
+    let (gpos, len) = find_table(d, b"GPOS")
+    if len == 0u64 { return out }
+    let features = gpos + be16(d, gpos + 6u64).to_u64()
+    let lookups = gpos + be16(d, gpos + 8u64).to_u64()
+    let seen = Set.new<u32>()
+    for i in 0u64..be16(d, features).to_u64() {
+        let rec = features + 2u64 + i * 6u64
+        if be32(d, rec) != 0x6b65726eu64 { continue }
+        let feat = features + be16(d, rec + 4u64).to_u64()
+        for j in 0u64..be16(d, feat + 2u64).to_u64() {
+            let li = be16(d, feat + 4u64 + j * 2u64)
+            if !seen.insert(li) { continue }
+            let lk = lookups + be16(d, lookups + 2u64 + li.to_u64() * 2u64).to_u64()
+            let kind = be16(d, lk)
+            for s in 0u64..be16(d, lk + 4u64).to_u64() {
+                let st = lk + be16(d, lk + 6u64 + s * 2u64).to_u64()
+                if kind == 2u32 {
+                    out.push(KernTable { lookup: li, at: st })
+                } else if kind == 9u32 && be16(d, st + 2u64) == 2u32 {
+                    out.push(KernTable { lookup: li, at: st + be32(d, st + 4u64) })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sum over lookups; within a lookup the first subtable that covers the pair decides.
+priv fn find_kern(d: [u8], f: Face, left: u32, right: u32) -> f32 {
+    let total = 0.0f32
+    let done = 0xffffffffu32
+    for k in f.kern {
+        if k.lookup == done { continue }
+        let t = k.at
+        let cov = coverage_index(d, t + be16(d, t + 2u64).to_u64(), left)
+        let .Some(ci) = cov else { continue }
+        let vf1 = be16(d, t + 4u64)
+        let vf2 = be16(d, t + 6u64)
+        let size1 = vf1.popcount().to_u64() * 2u64
+        let size2 = vf2.popcount().to_u64() * 2u64
+        let adv = (vf1 & 3u32).popcount().to_u64() * 2u64
+        let has_adv = (vf1 & 4u32) != 0u32
+        // Where a variable font keeps how the advance varies.
+        let device = if (vf1 & 0x40u32) != 0u32 { (vf1 & 0x3fu32).popcount().to_u64() * 2u64 } else { 0u64 }
+        if be16(d, t) == 1u32 {
+            let set = t + be16(d, t + 10u64 + ci * 2u64).to_u64()
+            let rec = 2u64 + size1 + size2
+            let lo = 0u64
+            let hi = be16(d, set).to_u64()
+            while lo < hi {
+                let mid = (lo + hi) / 2u64
+                let at = set + 2u64 + mid * rec
+                let g = be16(d, at)
+                if g < right { lo = mid + 1u64 }
+                else if g > right { hi = mid }
+                else {
+                    if has_adv { total = total + kern_value(d, f, set, at + 2u64, adv, device) }
+                    done = k.lookup
+                    break
+                }
+            }
+        } else {
+            let c1 = glyph_class(d, t + be16(d, t + 8u64).to_u64(), left)
+            let c2 = glyph_class(d, t + be16(d, t + 10u64).to_u64(), right)
+            let n1 = be16(d, t + 12u64).to_u64()
+            let n2 = be16(d, t + 14u64).to_u64()
+            if c1 < n1 && c2 < n2 {
+                if has_adv { total = total + kern_value(d, f, t, t + 16u64 + (c1 * n2 + c2) * (size1 + size2), adv, device) }
+                done = k.lookup
+            }
+        }
+    }
+    total
+}
+
+/// The advance in the value record at `rec` of the table at `parent`.
+priv fn kern_value(d: [u8], f: Face, parent: u64, rec: u64, adv: u64, device: u64) -> f32 {
+    let v = be16s(d, rec + adv).to_f32()
+    if device == 0u64 { return v }
+    let t = be16(d, rec + device).to_u64()
+    if t == 0u64 { v } else { v + device_delta(d, f.vary, parent + t) }
+}
+
+priv fn coverage_index(d: [u8], t: u64, glyph: u32) -> Option<u64> {
+    let ranges = be16(d, t) == 2u32
+    let step = if ranges { 6u64 } else { 2u64 }
+    let lo = 0u64
+    let hi = be16(d, t + 2u64).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let at = t + 4u64 + mid * step
+        let first = be16(d, at)
+        let last = if ranges { be16(d, at + 2u64) } else { first }
+        if glyph < first { hi = mid }
+        else if glyph > last { lo = mid + 1u64 }
+        else if ranges { return .Some((be16(d, at + 4u64) + glyph - first).to_u64()) }
+        else { return .Some(mid) }
+    }
+    .None
+}
+
+priv fn glyph_class(d: [u8], t: u64, glyph: u32) -> u64 {
+    if be16(d, t) == 1u32 {
+        let first = be16(d, t + 2u64)
+        if glyph < first || glyph - first >= be16(d, t + 4u64) { return 0u64 }
+        return be16(d, t + 6u64 + (glyph - first).to_u64() * 2u64).to_u64()
+    }
+    let lo = 0u64
+    let hi = be16(d, t + 2u64).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let at = t + 4u64 + mid * 6u64
+        if glyph < be16(d, at) { hi = mid }
+        else if glyph > be16(d, at + 2u64) { lo = mid + 1u64 }
+        else { return be16(d, at + 4u64).to_u64() }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scan conversion: exact signed area coverage, accumulated per row
+// ---------------------------------------------------------------------------------------------
+
+/// Lays out one line with its pen starting at `(x, y)` on the baseline and leaves its glyphs in
+/// `a.placed`. The pen snaps to quarter pixels across and, like browsers' upright text, to whole
+/// pixels down. `stroke` is the width of the outline to place instead of the letters, or 0.
+priv fn place_run(mut a: FontAtlas, x: f32, y: f32, size: f32, spacing: f32, face: u64, stroke: f32, light: bool, text: str) {
+    a.placed.clear()
+    if !(size > 0.0) || !std.f32.is_finite(size) || !std.f32.is_finite(x) || !std.f32.is_finite(y) { return }
+    if a.coverage.len() > MAX_COVERAGE {
+        a.glyphs = Map.new<u64, u32>()
+        a.outlines = Map.new<u64, u32>()
+        a.bitmaps.clear()
+        a.coverage.clear()
+    }
+    let sized = sized_face(mut a, face, size)
+    let scale = size / a.faces[sized].metrics.units_per_em
+    let tenths = (size * 10.0 + 0.5).to_u32()
+    let row = std.f32.floor(y + 0.5).to_i64()
+    let units = 0.0f32
+    let gaps = 0.0f32
+    let prev = 0u32
+    for ch in text.chars() {
+        let code: u32 = ch
+        let info = char_info(mut a, sized, code)
+        if info.face == sized { units = units + pair_kern(mut a, sized, prev, info.glyph) }
+        place_glyph(mut a, x + gaps + units * scale, row, info.face, tenths, info.glyph, stroke, light)
+        units = units + info.advance
+        if info.mark != 0u32 { place_glyph(mut a, x + gaps + units * scale, row, info.face, tenths, info.mark, stroke, light) }
+        gaps = gaps + spacing
+        prev = if info.face == sized { info.glyph } else { 0u32 }
+    }
+}
+
+priv fn place_glyph(mut a: FontAtlas, x: f32, row: i64, face: u64, tenths: u32, glyph: u32, stroke: f32, light: bool) {
+    let qx = std.f32.floor(x * 4.0 + 0.5).to_i64()
+    let px = (qx & 3i64).to_u32()
+    let g = if stroke > 0.0 { outline_bitmap(mut a, face, tenths, glyph, px, stroke) } else { glyph_bitmap(mut a, face, tenths, glyph, px, light) }
+    if g.w != 0u32 { a.placed.push(PlacedGlyph { g, x: (qx >> 2i64) + g.left.to_i64(), y: row + g.top.to_i64() }) }
+}
+
+/// The cached bitmap for a glyph's outline drawn with a round pen `width` pixels wide (in eighths).
+priv fn outline_bitmap(mut a: FontAtlas, face: u64, size_tenths: u32, glyph: u32, px: u32, width: f32) -> GlyphBitmap {
+    let eighths = std.f32.clamp(width * 8.0 + 0.5, 1.0, 16383.0).to_u64()
+    let key = (face << 56u64) | (eighths << 42u64) | (std.num.min(size_tenths, 0xffffffu32).to_u64() << 18u64) | (glyph.to_u64() << 2u64) | px.to_u64()
+    if a.outlines.lookup(key) is .Some(i) { return a.bitmaps[i.to_u64()] }
+    let b = rasterize_outline(mut a, face, size_tenths.to_f32() / 10.0, glyph, px.to_f32() * 0.25, eighths.to_f32() / 16.0)
+    a.outlines.insert(key, a.bitmaps.len().to_u32())
+    a.bitmaps.push(b)
+    b
+}
+
+priv fn rasterize_outline(mut a: FontAtlas, face: u64, size: f32, glyph: u32, ox: f32, hw: f32) -> GlyphBitmap {
+    let empty = GlyphBitmap { at: 0u64, w: 0u32, h: 0u32, left: 0i32, top: 0i32 }
+    a.raster_count = a.raster_count + 1u64
+    a.points.clear()
+    a.ends.clear()
+    let scale = size / a.faces[face].metrics.units_per_em
+    let xf = GlyphXf { a: scale, b: 0.0, c: 0.0, d: 0.0 - scale, e: ox, f: 0.0 }
+    load_outline(a.files[a.faces[face].file], a.faces[face], glyph, xf, 0u32, mut a.points, mut a.ends)
+    a.geom.edges.clear()
+    let start = 0u64
+    for end in a.ends {
+        if end > start {
+            a.geom.aux.clear()
+            flatten_contour(a.points[start..end], mut a.geom.aux)
+            a.geom.run.clear()
+            for p in a.geom.aux { add_point(mut a.geom.run, p.x, p.y) }
+            close_run(mut a.geom.run)
+            stroke_run(a.geom.run, true, hw, CAP_ROUND, CAP_ROUND, JOIN_ROUND, mut a.geom.edges)
+        }
+        start = end
+    }
+    if a.geom.edges.len() == 0u64 { return empty }
+    let (x0, y0, x1, y1) = edge_box(a.geom.edges, 0u64, a.geom.edges.len())
+    let left = std.f32.floor(x0)
+    let top = std.f32.floor(y0)
+    let w = (std.f32.ceil(x1) - left).to_u64()
+    let h = (std.f32.ceil(y1) - top).to_u64()
+    if w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 { return empty }
+    let count = a.geom.edges.len()
+    cover_build(mut a.geom, 0u64, count, 1.0, 0.0 - left, 0.0 - top, w, h)
+    let at = a.coverage.len()
+    if a.row.len() < w { a.row = Vec.filled<u8>(w, 0u8) }
+    for y in 0u64..h {
+        std.slice.fill<u8>(mut a.row[0..w], 0u8)
+        let _ = cover_row(mut a.geom, y, mut a.row)
+        a.coverage.push_bytes(a.row[0..w])
+    }
+    GlyphBitmap { at, w: w.to_u32(), h: h.to_u32(), left: left.to_i32(), top: top.to_i32() }
+}
+
+/// The cached bitmap for a glyph at a quarter-pixel phase across (`px` in 0..4).
+priv fn glyph_bitmap(mut a: FontAtlas, face: u64, size_tenths: u32, glyph: u32, px: u32, light: bool) -> GlyphBitmap {
+    let key = (face << 56u64) | (size_tenths.to_u64() << 24u64) | (glyph.to_u64() << 4u64) | (if light { 4u64 } else { 0u64 }) | px.to_u64()
+    if a.glyphs.lookup(key) is .Some(i) { return a.bitmaps[i.to_u64()] }
+    let b = rasterize(mut a, face, size_tenths.to_f32() / 10.0, glyph, px.to_f32() * 0.25, if light { EMBOLDEN_LIGHT } else { EMBOLDEN_DARK })
+    a.glyphs.insert(key, a.bitmaps.len().to_u32())
+    a.bitmaps.push(b)
+    b
+}
+
+priv fn rasterize(mut a: FontAtlas, face: u64, size: f32, glyph: u32, ox: f32, embolden: f32) -> GlyphBitmap {
+    a.raster_count = a.raster_count + 1u64
+    a.points.clear()
+    a.ends.clear()
+    let scale = size / a.faces[face].metrics.units_per_em
+    // y flips here: font units go up, pixels go down.
+    let xf = GlyphXf { a: scale, b: 0.0, c: 0.0, d: 0.0 - scale, e: ox, f: 0.0 }
+    load_outline(a.files[a.faces[face].file], a.faces[face], glyph, xf, 0u32, mut a.points, mut a.ends)
+    if a.points.len() == 0u64 { return GlyphBitmap { at: 0u64, w: 0u32, h: 0u32, left: 0i32, top: 0i32 } }
+    let from = 0u64
+    for end in a.ends {
+        embolden_contour(mut a.points, from, end, embolden)
+        from = end
+    }
+    let x0 = a.points[0].x
+    let x1 = x0
+    let y0 = a.points[0].y
+    let y1 = y0
+    for p in a.points {
+        x0 = std.f32.min(x0, p.x)
+        x1 = std.f32.max(x1, p.x)
+        y0 = std.f32.min(y0, p.y)
+        y1 = std.f32.max(y1, p.y)
+    }
+    let left = std.f32.floor(x0)
+    let top = std.f32.floor(y0)
+    let w = (std.f32.ceil(x1) - left).to_u64()
+    let h = (std.f32.ceil(y1) - top).to_u64()
+    if w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 {
+        return GlyphBitmap { at: 0u64, w: 0u32, h: 0u32, left: 0i32, top: 0i32 }
+    }
+    let r = AreaRaster { stride: w + 3u64, h, left, top }
+    a.accum.clear()
+    for _ in 0u64..(r.stride * h) { a.accum.push(0.0) }
+    let start = 0u64
+    for end in a.ends {
+        if end > start {
+            a.geom.aux.clear()
+            flatten_contour(a.points[start..end], mut a.geom.aux)
+            let prev = a.geom.aux[0]
+            for p in a.geom.aux { add_line(r, prev.x, prev.y, p.x, p.y, mut a.accum); prev = p }
+        }
+        start = end
+    }
+    let at = a.coverage.len()
+    for y in 0u64..h {
+        let sum = 0.0f32
+        for x in 0u64..w {
+            sum = sum + a.accum[y * r.stride + x]
+            a.coverage.push((std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    GlyphBitmap { at, w: w.to_u32(), h: h.to_u32(), left: left.to_i32(), top: top.to_i32() }
+}
+
+/// Moves the points `from..to` of one contour outwards by `by` pixels. TrueType fills to the right
+/// of an outline, so outwards is left, also for the holes.
+priv fn embolden_contour(mut p: Vec<OutlinePoint>, from: u64, to: u64, by: f32) {
+    if to < from + 3u64 { return }
+    let n = to - from
+    let first = p[from]
+    let (ax, ay) = (0.0f32, 0.0f32)
+    // Direction into the first point, past any points on top of it.
+    let k = n - 1u64
+    while k > 0u64 && ax == 0.0 && ay == 0.0 {
+        let d = direction(p[from + k], first)
+        ax = d.0
+        ay = d.1
+        k = k - 1u64
+    }
+    for i in 0u64..n {
+        let cur = p[from + i]
+        let next = if i + 1u64 == n { first } else { p[from + i + 1u64] }
+        let (bx, by_) = direction(cur, next)
+        if bx == 0.0 && by_ == 0.0 { bx = ax; by_ = ay }
+        // Miter join, capped at sharp corners.
+        let k2 = by / std.f32.max(1.0 + ax * bx + ay * by_, 0.5)
+        p[from + i] = OutlinePoint { x: cur.x + (ay + by_) * k2, y: cur.y - (ax + bx) * k2, on: cur.on }
+        ax = bx
+        ay = by_
+    }
+}
+
+/// Unit vector from `a` to `b`; zero when they coincide.
+@inline
+priv fn direction(a: OutlinePoint, b: OutlinePoint) -> (f32, f32) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.hypot(dx, dy)
+    if len < 0.0001 { (0.0, 0.0) } else { (dx / len, dy / len) }
+}
+
+@derive(Copy)
+priv struct AreaRaster { stride: u64, h: u64, left: f32, top: f32 }
+
+/// Walks a closed contour of on- and off-curve points; two offs in a row imply an on between. The
+/// last point is the first one again.
+priv fn flatten_contour(p: [OutlinePoint], mut out: Vec<Pt>) {
+    let n = p.len()
+    let last = p[n - 1u64]
+    let first = p[0]
+    let sx = first.x
+    let sy = first.y
+    if !first.on {
+        if last.on { sx = last.x; sy = last.y } else { sx = (first.x + last.x) * 0.5; sy = (first.y + last.y) * 0.5 }
+    }
+    out.push(Pt { x: sx, y: sy })
+    let cx = sx
+    let cy = sy
+    let qx = 0.0f32
+    let qy = 0.0f32
+    let pending = false
+    for q in p {
+        if q.on {
+            if pending { add_quad(cx, cy, qx, qy, q.x, q.y, mut out) } else { out.push(Pt { x: q.x, y: q.y }) }
+            cx = q.x
+            cy = q.y
+            pending = false
+        } else {
+            if pending {
+                let mx = (qx + q.x) * 0.5
+                let my = (qy + q.y) * 0.5
+                add_quad(cx, cy, qx, qy, mx, my, mut out)
+                cx = mx
+                cy = my
+            }
+            qx = q.x
+            qy = q.y
+            pending = true
+        }
+    }
+    if pending { add_quad(cx, cy, qx, qy, sx, sy, mut out) } else { out.push(Pt { x: sx, y: sy }) }
+}
+
+priv fn add_quad(x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, mut out: Vec<Pt>) {
+    // Chord error of n segments is |p0 - 2 p1 + p2| / (4 n^2); keep it under 1/50 px.
+    let dd = std.f32.hypot(x0 - 2.0 * x1 + x2, y0 - 2.0 * y1 + y2)
+    let n = std.f32.clamp(std.f32.ceil(std.f32.sqrt(dd * 12.5)), 1.0, 64.0).to_u64()
+    for i in 1u64..=n {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        let x = if i == n { x2 } else { u * u * x0 + 2.0 * u * t * x1 + t * t * x2 }
+        let y = if i == n { y2 } else { u * u * y0 + 2.0 * u * t * y1 + t * t * y2 }
+        out.push(Pt { x, y })
+    }
+}
+
+/// Adds the signed area to the right of an edge, as differences a running sum turns to coverage.
+priv fn add_line(r: AreaRaster, ax: f32, ay: f32, bx: f32, by: f32, mut acc: [f32]) {
+    if ay == by { return }
+    let down = ay < by
+    let dir = if down { 1.0f32 } else { -1.0f32 }
+    let x0 = (if down { ax } else { bx }) - r.left
+    let y0 = (if down { ay } else { by }) - r.top
+    let x1 = (if down { bx } else { ax }) - r.left
+    let y1 = (if down { by } else { ay }) - r.top
+    let slope = (x1 - x0) / (y1 - y0)
+    let x = x0
+    let last = std.num.min(std.f32.ceil(y1).to_u64(), r.h)
+    for row in y0.to_u64()..last {
+        let ry = row.to_f32()
+        let base = row * r.stride
+        let dy = std.f32.min(ry + 1.0, y1) - std.f32.max(ry, y0)
+        let next = std.f32.max(x + slope * dy, 0.0)
+        let _ = add_cells(mut acc, base, x, next, dy * dir)
+        x = next
+    }
+}
